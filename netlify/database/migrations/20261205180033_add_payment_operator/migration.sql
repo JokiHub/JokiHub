@@ -1,0 +1,2 @@
+ALTER TABLE "transactions" ADD COLUMN "operator_id" uuid;--> statement-breakpoint
+ALTER TABLE "transactions" ADD CONSTRAINT "transactions_operator_id_accounts_id_fkey" FOREIGN KEY ("operator_id") REFERENCES "accounts"("id");

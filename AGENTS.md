@@ -1,0 +1,8 @@
+# JokiHub
+
+- The browser app is Vite with plain JavaScript and CSS. `web/app.js` serves the marketplace, navigation, and Identity flows; `web/dashboard.js` serves role dashboards; `web/ui.js` supplies escaped view helpers and API calls. `web/games.js` is curated game and sample catalog metadata, not application storage. Original static artwork lives in `public/img/`.
+- `netlify/server/index.ts` provides the same-origin `/api/*` API. `market.ts` owns the state machine and ledger. `verification.ts` owns manual identity verification and private document access. Keep frontend rewrites scoped so they do not intercept API routes.
+- Persistent records live in Netlify Database via Drizzle. Define changes in `db/schema.ts` and generate a migration in `netlify/database/migrations/`. Payment screenshots and identity photos are stored in separate private Netlify Blobs stores and served only through authorized API requests.
+- Use descriptive names and Indonesian user-facing copy. Escape rendered user text. Validate API inputs and permissions on the server, not only in buttons or forms. Never log bank details, identity documents, or credentials.
+- Monetary amounts use whole rupiah and rates use basis points. Serialize monetary and role writes with a PostgreSQL transaction lock, keep ledger entries append-only, and preserve request, active duplicate, screenshot digest, and bank reference uniqueness. No balance changes happen directly in the browser.
+- Funds are released only by valid state transitions; cash never initiates a bank transfer. Do not loosen the default-off cash switch, manual reconciliation, or KYC rules for preview convenience.

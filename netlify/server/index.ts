@@ -1,0 +1,812 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { Readable } from 'node:stream'
+export interface Config { path: string }
+export interface Context { deploy?: { context?: string } }
+import { adminAuth, bucket, firestore } from '../../db/index'
+import {
+  type Account, type Actor, Problem, announce, catalog, configuration, createDeal,
+  dealActions, dealExpiresAt, ensure, fresh, getDeal, id, integer, isAccountOnline, isFirestoreSetupError, isMissingIndexError, locked,
+  onboard, payerFor, saveListing, sendMessage, slugify, staff,
+  sweepExpiredPending, text, uidPattern, updateDeal, uploadProof, type Deal, type Listing,
+} from './market'
+import { identityPreview, reviewIdentity, uploadIdentity, verificationQueue, viewIdentity } from './verification'
+
+export const config: Config = { path: '/api/*' }
+const json = (value: unknown, status = 200, extraHeaders?: Record<string, string>) =>
+  Response.json(value, { status, headers: { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', ...extraHeaders } })
+
+function parseCookies(header: string | null) {
+  const out: Record<string, string> = {}
+  if (!header) return out
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx > 0) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim())
+  }
+  return out
+}
+
+function extractToken(request: Request, url: URL) {
+  const auth = request.headers.get('authorization')
+  if (auth?.startsWith('Bearer ')) return auth.slice(7).trim()
+  const qp = url.searchParams.get('token')
+  if (qp) return qp.trim()
+  return parseCookies(request.headers.get('cookie')).jokihub_session || null
+}
+
+async function identity(request: Request, url: URL) {
+  const token = extractToken(request, url)
+  if (!token) return null
+  const decoded = await adminAuth.verifyIdToken(token).catch(() => null)
+  if (!decoded || !uidPattern.test(decoded.uid)) return null
+  const provider = decoded.firebase?.sign_in_provider || 'password'
+  const isSocialCustom = provider === 'custom' || provider === 'google.com'
+  const email = typeof decoded.email === 'string' ? decoded.email.toLowerCase() : `${decoded.uid}@tiktok.jokihub.local`
+  if (!decoded.email_verified && !isSocialCustom) return null
+  const adminEmail = (process.env.JOKIHUB_ADMIN_EMAIL || process.env.RANKFORGE_ADMIN_EMAIL)?.trim().toLowerCase()
+  return {
+    id: decoded.uid,
+    email,
+    name: typeof decoded.name === 'string' ? decoded.name : undefined,
+    provider: provider === 'google.com' ? 'google' : provider === 'custom' ? 'tiktok' : 'email',
+    admin: decoded.admin === true || (!!adminEmail && email === adminEmail && decoded.email_verified === true),
+  }
+}
+
+async function fields(request: Request) {
+  ensure(request.headers.get('content-type')?.includes('application/json'), 'Format permintaan tidak valid.', 415)
+  const raw = await request.text()
+  ensure(raw.length <= 10000, 'Data terlalu besar.', 413)
+  const data = JSON.parse(raw)
+  ensure(data && typeof data === 'object' && !Array.isArray(data), 'Data tidak valid.')
+  return data as Record<string, unknown>
+}
+
+async function getActivityForActor(actor: Actor, afterId = 0) {
+  type ActivityRow = { id: number; accountId: string; transactionId?: string | null; kind: string; label: string; created: string }
+  const runActivityQuery = async (base: FirebaseFirestore.Query) => {
+    try {
+      const snap = await (afterId > 0 ? base.where('id', '>', afterId) : base).orderBy('id', 'desc').limit(60).get()
+      return snap.docs.map(doc => doc.data() as ActivityRow)
+    } catch (error) {
+      if (!isMissingIndexError(error)) throw error
+      const snap = await base.get()
+      return snap.docs
+        .map(doc => doc.data() as ActivityRow)
+        .filter(row => row.id > afterId)
+        .sort((a, b) => b.id - a.id)
+        .slice(0, 60)
+    }
+  }
+  const queries: FirebaseFirestore.Query[] = [firestore.collection('activity').where('accountId', '==', actor.id)]
+  if (staff(actor)) queries.push(firestore.collection('activity').where('kind', '==', 'staff_queue'))
+  if (actor.admin) queries.push(firestore.collection('activity').where('kind', '==', 'admin_queue'))
+  const batches = await Promise.all(queries.map(runActivityQuery))
+  const map = new Map<number, ActivityRow>()
+  for (const rows of batches) {
+    for (const row of rows) map.set(row.id, row)
+  }
+  return [...map.values()].sort((a, b) => b.id - a.id).slice(0, 60)
+}
+
+async function getDealsForActor(actor: Actor): Promise<Deal[]> {
+  if (staff(actor)) {
+    const snap = await firestore.collection('transactions').orderBy('updatedAt', 'desc').limit(160).get()
+    return snap.docs.map(d => d.data() as Deal)
+  }
+  const runDealQuery = async (field: 'requesterId' | 'partnerId') => {
+    try {
+      const snap = await firestore.collection('transactions').where(field, '==', actor.id).orderBy('updatedAt', 'desc').limit(120).get()
+      return snap.docs.map(d => d.data() as Deal)
+    } catch (error) {
+      if (!isMissingIndexError(error)) throw error
+      const snap = await firestore.collection('transactions').where(field, '==', actor.id).get()
+      return snap.docs
+        .map(d => d.data() as Deal)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 120)
+    }
+  }
+  const [reqDeals, partDeals] = await Promise.all([runDealQuery('requesterId'), runDealQuery('partnerId')])
+  const map = new Map<string, Deal>()
+  for (const deal of [...reqDeals, ...partDeals]) map.set(deal.id, deal)
+  return [...map.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 160)
+}
+
+async function dashboard(actor: Actor) {
+  await sweepExpiredPending()
+  const getTickets = async () => {
+    const base = staff(actor)
+      ? firestore.collection('tickets')
+      : firestore.collection('tickets').where('accountId', '==', actor.id)
+    try {
+      const snap = await base.orderBy('createdAt', 'desc').limit(100).get()
+      return snap.docs.map(d => ({ ...d.data(), created: d.data().createdAt }))
+    } catch (error) {
+      if (!isMissingIndexError(error)) throw error
+      const snap = await base.get()
+      return snap.docs
+        .map(d => ({ ...d.data(), created: d.data().createdAt as string }))
+        .sort((a, b) => (b.created || '').localeCompare(a.created || ''))
+        .slice(0, 100)
+    }
+  }
+  const getOwnListings = async () => {
+    try {
+      const snap = await firestore.collection('listings').where('sellerId', '==', actor.id).orderBy('createdAt', 'desc').get()
+      return snap.docs.map(d => d.data() as Listing)
+    } catch (error) {
+      if (!isMissingIndexError(error)) throw error
+      const snap = await firestore.collection('listings').where('sellerId', '==', actor.id).get()
+      return snap.docs
+        .map(d => d.data() as Listing)
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    }
+  }
+  const getCommissionSum = async () => {
+    try {
+      const snap = await firestore.collection('ledger').where('accountId', '==', actor.id).where('event', '==', 'commission').get()
+      return snap.docs.reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
+    } catch (error) {
+      if (!isMissingIndexError(error)) throw error
+      const snap = await firestore.collection('ledger').where('accountId', '==', actor.id).get()
+      return snap.docs
+        .filter(doc => doc.data().event === 'commission')
+        .reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
+    }
+  }
+  const getMerchants = async () => {
+    try {
+      const snap = await firestore.collection('accounts').where('role', '==', 'merchant').where('advertised', '==', true).where('kyc', '==', 'approved').where('suspended', '==', false).limit(100).get()
+      return snap.docs.map(d => d.data() as Account)
+    } catch (error) {
+      if (!isMissingIndexError(error)) throw error
+      const snap = await firestore.collection('accounts').where('role', '==', 'merchant').get()
+      return snap.docs
+        .map(d => d.data() as Account)
+        .filter(m => m.advertised && m.kyc === 'approved' && !m.suspended)
+        .slice(0, 100)
+    }
+  }
+  const [info, deals, alerts, helpRows, ownListings, referrals, merchantAccounts, verificationRequests, accSnap] = await Promise.all([
+    configuration(),
+    getDealsForActor(actor),
+    getActivityForActor(actor),
+    getTickets(),
+    getOwnListings(),
+    getCommissionSum(),
+    getMerchants(),
+    verificationQueue(actor),
+    firestore.collection('accounts').doc(actor.id).get(),
+  ])
+
+  const currentAccount = (accSnap.data() as Account | undefined) || actor
+  const nowIso = new Date().toISOString()
+  const lastSeenMs = currentAccount.lastSeenAt ? new Date(currentAccount.lastSeenAt).getTime() : 0
+  if (!lastSeenMs || Date.now() - lastSeenMs > 30_000) {
+    currentAccount.lastSeenAt = nowIso
+    void firestore.collection('accounts').doc(actor.id).update({ lastSeenAt: nowIso }).catch(() => {})
+  }
+  const merchantList = merchantAccounts.map(m => ({
+    id: m.id,
+    name: m.name,
+    bio: m.bio,
+    depositFeeBps: m.depositFeeBps,
+    withdrawalFeeBps: m.withdrawalFeeBps,
+    merchantMinDeposit: m.merchantMinDeposit || 10000,
+    merchantMinWithdrawal: m.merchantMinWithdrawal || 10000,
+    phone: m.phone || '',
+    whatsapp: m.whatsapp || '',
+    telegram: m.telegram || '',
+    online: isAccountOnline(m),
+    lastSeenAt: m.lastSeenAt || null,
+  })).sort((a, b) => Number(b.online) - Number(a.online))
+
+  let people: unknown[] = []
+  let financial: unknown[] = []
+  if (actor.admin) {
+    const [peopleSnap, completedSnap] = await Promise.all([
+      firestore.collection('accounts').orderBy('createdAt', 'desc').limit(150).get(),
+      firestore.collection('transactions').where('status', '==', 'completed').get(),
+    ])
+    people = peopleSnap.docs.map(d => {
+      const p = d.data() as Account
+      return { id: p.id, name: p.name, email: p.email, role: p.role, suspended: p.suspended, kyc: p.kyc, hasDocument: !!p.kycDocument }
+    })
+    const grouped = new Map<string, { kind: string; volume: number; fee: number; commission: number; total: number }>()
+    for (const doc of completedSnap.docs) {
+      const t = doc.data() as Deal
+      const g = grouped.get(t.kind) || { kind: t.kind, volume: 0, fee: 0, commission: 0, total: 0 }
+      g.volume += t.amount
+      g.fee += (t.fee - t.commission)
+      g.commission += t.commission
+      g.total += 1
+      grouped.set(t.kind, g)
+    }
+    financial = [...grouped.values()]
+  }
+
+  const lastAlertId = currentAccount.lastAlertId ?? 0
+  return {
+    actor: {
+      id: actor.id, name: currentAccount.name, slug: currentAccount.slug, role: actor.admin ? 'admin' : currentAccount.role,
+      bio: currentAccount.bio, available: currentAccount.available, held: currentAccount.held,
+      kyc: currentAccount.kyc, referralCode: currentAccount.referralCode, bank: currentAccount.bank, phone: currentAccount.phone,
+      whatsapp: currentAccount.whatsapp, telegram: currentAccount.telegram,
+      depositFeeBps: currentAccount.depositFeeBps, withdrawalFeeBps: currentAccount.withdrawalFeeBps,
+      merchantMinDeposit: currentAccount.merchantMinDeposit || 10000,
+      merchantMinWithdrawal: currentAccount.merchantMinWithdrawal || 10000,
+      lastAlertId, advertised: currentAccount.advertised,
+      online: isAccountOnline(currentAccount),
+      lastSeenAt: currentAccount.lastSeenAt || null,
+      roleUpdatedAt: currentAccount.roleUpdatedAt || null,
+    },
+    verification: { hasDocument: !!currentAccount.kycDocument, reason: currentAccount.kycRejection || null, requests: verificationRequests },
+    info: { feeBps: info.feeBps, referralBps: info.referralBps, cashEnabled: info.cashEnabled, merchantMinDeposit: info.merchantMinDeposit || 10000, roleSwitchDays: info.roleSwitchDays ?? 1, bank: actor.admin ? info.bank : undefined, promo: info.promo, customAuthDomain: info.customAuthDomain || '' },
+    deals: deals.map(deal => ({
+      id: deal.id, title: deal.title, kind: deal.kind, status: deal.status, amount: deal.amount, fee: deal.fee,
+      updated: deal.updatedAt, expiresAt: dealExpiresAt(deal), durationHours: deal.durationHours || null, workDeadline: deal.workDeadline || null,
+      canCancel: dealActions(deal, actor).includes('cancel'),
+      direction: deal.requesterId === actor.id ? 'out' : deal.partnerId === actor.id ? 'in' : 'all',
+    })),
+    alerts,
+    unreadAlerts: alerts.filter(item => item.id > lastAlertId).length,
+    help: helpRows,
+    ownListings,
+    referrals, merchants: merchantList, people, financial,
+  }
+}
+
+async function dealDetails(actor: Actor, dealId: string, page: string | null) {
+  await sweepExpiredPending()
+  const deal = await getDeal(dealId, actor)
+  const beforeIso = page && Number.isFinite(new Date(page).getTime()) ? new Date(page).toISOString() : null
+  const getMessages = async () => {
+    try {
+      let msgQuery = firestore.collection('messages').where('transactionId', '==', deal.id)
+      if (beforeIso) msgQuery = msgQuery.where('createdAt', '<', beforeIso)
+      const snap = await msgQuery.orderBy('createdAt', 'desc').limit(150).get()
+      return snap.docs.map(d => d.data())
+    } catch (error) {
+      if (!isMissingIndexError(error)) throw error
+      const snap = await firestore.collection('messages').where('transactionId', '==', deal.id).get()
+      return snap.docs
+        .map(d => d.data())
+        .filter(m => !beforeIso || (m.createdAt as string) < beforeIso)
+        .sort((a, b) => (b.createdAt as string).localeCompare(a.createdAt as string))
+        .slice(0, 150)
+    }
+  }
+  const [msgDocs, reviewSnap] = await Promise.all([
+    getMessages(),
+    firestore.collection('reviews').doc(deal.id).get(),
+  ])
+  const thread = msgDocs.map(m => ({ id: m.id, authorId: m.authorId, author: m.authorName || 'Pengguna', body: m.body, created: m.createdAt })).reverse()
+  const review = reviewSnap.exists ? { rating: reviewSnap.data()!.rating, body: reviewSnap.data()!.body } : null
+  const { bank, phone, proofDigest, bankReference, key, proofType, ...safe } = deal
+  const canSeePayment = actor.admin || !staff(actor)
+  const actions = dealActions(deal, actor).filter(action => action !== 'review' || !review)
+  const canSend = !['completed', 'cancelled'].includes(deal.status) && (!staff(actor) || deal.status === 'disputed' || deal.operatorId === actor.id)
+  return {
+    ...safe, expiresAt: dealExpiresAt(deal),
+    detail: deal.kind === 'order' || canSeePayment ? safe.detail : '',
+    bank: canSeePayment && (deal.status !== 'pending' || (actor.admin && deal.kind !== 'order')) ? bank : '',
+    phone: canSeePayment ? phone : '', bankReference: canSeePayment ? bankReference : null,
+    proof: canSeePayment && !!proofType, actions, thread, review, canSend,
+    canPay: actor.id === payerFor(deal) && deal.status === 'active',
+  }
+}
+
+function normalizeTelegram(raw: unknown) {
+  const cleaned = text(raw, 64).replace(/^https?:\/\/t\.me\//i, '').replace(/^@/, '').trim()
+  if (!cleaned) return ''
+  ensure(/^[a-zA-Z0-9_]{3,32}$/.test(cleaned), 'Username Telegram tidak valid (3–32 karakter huruf, angka, atau garis bawah).')
+  return cleaned
+}
+
+function formatRoleCooldown(ms: number) {
+  const mins = Math.max(1, Math.ceil(ms / 60_000))
+  const days = Math.floor(mins / 1440)
+  const hours = Math.floor((mins % 1440) / 60)
+  const remMins = mins % 60
+  if (days > 0) return hours > 0 ? `${days} hari ${hours} jam` : `${days} hari`
+  if (hours > 0) return remMins > 0 ? `${hours} jam ${remMins} menit` : `${hours} jam`
+  return `${mins} menit`
+}
+
+async function profile(actor: Actor, data: Record<string, unknown>) {
+  return locked(async tx => {
+    const [current, settings] = await Promise.all([fresh(tx, actor), configuration(tx)])
+    const allowedRoles = ['user', 'booster', 'merchant'] as const
+    const requestedRole = typeof data.role === 'string' && allowedRoles.includes(data.role as typeof allowedRoles[number])
+      ? (data.role as Account['role'])
+      : current.role
+    const roleChanged = !staff(current) && requestedRole !== current.role
+    const role = roleChanged ? requestedRole : current.role
+
+    if (roleChanged) {
+      const cooldownDays = settings.roleSwitchDays ?? 1
+      if (cooldownDays > 0 && current.roleUpdatedAt) {
+        const lastMs = new Date(current.roleUpdatedAt).getTime()
+        if (Number.isFinite(lastMs)) {
+          const remainingMs = lastMs + cooldownDays * 86_400_000 - Date.now()
+          ensure(
+            remainingMs <= 0,
+            `Peran baru dapat diubah kembali dalam ${formatRoleCooldown(remainingMs)} (durasi minimal ${cooldownDays} hari diatur admin).`,
+            409,
+          )
+        }
+      }
+      const activeStatuses = ['pending', 'active', 'confirmation', 'disputed']
+      const hasOpenDeals = async (field: 'requesterId' | 'partnerId') => {
+        try {
+          const snap = await tx.get(
+            firestore.collection('transactions').where(field, '==', current.id).where('status', 'in', activeStatuses).limit(1),
+          )
+          return !snap.empty
+        } catch (error) {
+          if (!isMissingIndexError(error)) throw error
+          const snap = await tx.get(firestore.collection('transactions').where(field, '==', current.id))
+          return snap.docs.some(d => activeStatuses.includes(String(d.data().status)))
+        }
+      }
+      const [openReq, openPart] = await Promise.all([hasOpenDeals('requesterId'), hasOpenDeals('partnerId')])
+      ensure(!openReq && !openPart, 'Selesaikan atau batalkan semua transaksi aktif terlebih dahulu sebelum mengganti peran.', 409)
+    }
+
+    let listingsToDeactivate: FirebaseFirestore.DocumentReference[] = []
+    if (roleChanged && current.role === 'booster' && role !== 'booster') {
+      const ownSnap = await tx.get(firestore.collection('listings').where('sellerId', '==', current.id))
+      listingsToDeactivate = ownSnap.docs.filter(d => d.data().active === true).map(d => d.ref)
+    }
+
+    const name = text(data.name, 65, 2)
+    const slug = slugify(text(data.slug, 80, 3))
+    ensure(slug.length >= 3, 'URL profil minimal 3 karakter.')
+
+    const slugRef = firestore.collection('slugs').doc(slug)
+    const slugSnap = await tx.get(slugRef)
+    ensure(!slugSnap.exists || slugSnap.data()?.accountId === current.id, 'URL profil sudah digunakan pengguna lain.', 409)
+
+    const bank = text(data.bank, 180)
+    const phone = text(data.phone, 24)
+    const whatsapp = text(data.whatsapp, 24)
+    const telegram = normalizeTelegram(data.telegram)
+    if (phone) ensure(/^\+?[\d -]{8,23}$/.test(phone), 'Nomor HP tidak valid.')
+    if (whatsapp) ensure(/^\+?[\d -]{8,23}$/.test(whatsapp), 'Nomor WhatsApp tidak valid.')
+    const depositFeeBps = role === 'merchant' ? integer(data.depositFeeBps ?? 0, 5000, 0) : 0
+    const withdrawalFeeBps = role === 'merchant' ? integer(data.withdrawalFeeBps ?? 0, 5000, 0) : 0
+    const merchantMinDeposit = role === 'merchant' ? integer(data.merchantMinDeposit ?? 10000, 100_000_000, 10000) : 10000
+    const merchantMinWithdrawal = role === 'merchant' ? integer(data.merchantMinWithdrawal ?? 10000, 100_000_000, 10000) : 10000
+    const advertised = role === 'merchant' && data.advertised === true
+    if (advertised) ensure(current.kyc === 'approved' && bank.length >= 8 && /^\+?[\d -]{8,23}$/.test(phone), 'Verifikasi identitas dan isi informasi bank serta nomor HP sebelum memasang iklan.')
+
+    if (current.slug !== slug) {
+      tx.delete(firestore.collection('slugs').doc(current.slug))
+      tx.set(slugRef, { accountId: current.id })
+    }
+    for (const listingRef of listingsToDeactivate) {
+      tx.update(listingRef, { active: false })
+    }
+    const roleUpdatedAt = roleChanged ? new Date().toISOString() : (current.roleUpdatedAt || null)
+    tx.update(firestore.collection('accounts').doc(actor.id), {
+      name, slug, role, roleUpdatedAt, bio: text(data.bio, 1100),
+      bank: role === 'merchant' ? bank : '', phone, whatsapp, telegram,
+      depositFeeBps, withdrawalFeeBps, merchantMinDeposit, merchantMinWithdrawal, advertised,
+    })
+    const roleLabels: Record<string, string> = { user: 'Pemain', booster: 'Penjoki', merchant: 'Merchant' }
+    announce(tx, [actor.id], 'account', roleChanged ? `Peran akun diubah menjadi ${roleLabels[role] || role}.` : 'Profil akun diperbarui.')
+  })
+}
+
+async function updatePresence(actor: Actor, data: Record<string, unknown>) {
+  const status = text(data.status, 16, 1)
+  ensure(['ping', 'offline', 'logout'].includes(status), 'Status kehadiran tidak valid.')
+  const patch = status === 'ping'
+    ? { lastSeenAt: new Date().toISOString() }
+    : { lastSeenAt: '' }
+  await firestore.collection('accounts').doc(actor.id).update(patch)
+}
+
+async function markNotificationsRead(actor: Actor, data: Record<string, unknown>) {
+  const alerts = await getActivityForActor(actor)
+  const latestId = alerts[0]?.id || 0
+  const requested = typeof data.lastAlertId === 'number' ? integer(data.lastAlertId, Number.MAX_SAFE_INTEGER, 0) : 0
+  const targetId = Math.max(latestId, requested, actor.lastAlertId || 0)
+  await firestore.collection('accounts').doc(actor.id).update({ lastAlertId: targetId })
+}
+
+async function moderation(actor: Actor, data: Record<string, unknown>) {
+  return locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(current.admin, 'Akses khusus admin.', 403)
+    const action = data.action
+    let target: Account | undefined
+    if (action === 'assistant') {
+      const email = text(data.email, 254, 5).toLowerCase()
+      const snap = await tx.get(firestore.collection('accounts').where('email', '==', email).limit(1))
+      target = snap.docs[0]?.data() as Account | undefined
+    } else {
+      const snap = await tx.get(firestore.collection('accounts').doc(id(data.id)))
+      target = snap.data() as Account | undefined
+    }
+    ensure(target && target.id !== actor.id, 'Akun tujuan tidak ditemukan atau merupakan akun Anda.', 404)
+    if (action === 'assistant' || action === 'remove_assistant') {
+      ensure(action === 'assistant' ? target.role === 'user' && target.available === 0 && target.held === 0 : target.role === 'assistant', 'Hanya akun pemain tanpa saldo yang dapat dijadikan asisten.')
+      const [reqOpen, partOpen] = await Promise.all([
+        tx.get(firestore.collection('transactions').where('requesterId', '==', target.id).where('status', 'in', ['pending', 'active', 'confirmation', 'disputed']).limit(1)),
+        tx.get(firestore.collection('transactions').where('partnerId', '==', target.id).where('status', 'in', ['pending', 'active', 'confirmation', 'disputed']).limit(1)),
+      ])
+      ensure(reqOpen.empty && partOpen.empty, 'Selesaikan transaksi akun ini terlebih dahulu.')
+      tx.update(firestore.collection('accounts').doc(target.id), { role: action === 'assistant' ? 'assistant' : 'user' })
+    } else {
+      ensure(action === 'suspend' || action === 'restore', 'Aksi admin tidak valid.')
+      tx.update(firestore.collection('accounts').doc(target.id), { suspended: action === 'suspend' })
+    }
+    announce(tx, [target.id, current.id], 'moderation', 'Status atau peran akun diperbarui.')
+  })
+}
+
+async function storeSettings(actor: Actor, data: Record<string, unknown>) {
+  return locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(current.admin, 'Akses khusus admin.', 403)
+    const feeBps = integer(data.feeBps, 10000)
+    const referralBps = integer(data.referralBps, feeBps)
+    const bank = text(data.bank, 180)
+    const cashEnabled = data.cashEnabled === true
+    const merchantMinDeposit = integer(data.merchantMinDeposit ?? 10000, 100_000_000, 1000)
+    const roleSwitchDays = integer(data.roleSwitchDays ?? 1, 365, 0)
+    ensure(!cashEnabled || (bank.length >= 8 && data.operationalReady === true), 'Aktivasi memerlukan rekening platform dan konfirmasi kesiapan verifikasi manual serta rekonsiliasi.')
+    const rawDomain = text(data.customAuthDomain, 120).replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase()
+    if (rawDomain) ensure(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(rawDomain), 'Format domain kustom tidak valid (contoh: domainanda.com).')
+    const values = { id: 1, feeBps, referralBps, bank, cashEnabled, merchantMinDeposit, roleSwitchDays, promo: text(data.promo, 180), customAuthDomain: rawDomain }
+    tx.set(firestore.collection('settings').doc('market'), values)
+    announce(tx, [actor.id], 'settings', 'Pengaturan marketplace diperbarui.')
+  })
+}
+
+async function ticketAction(actor: Actor, data: Record<string, unknown>, ticketId?: string) {
+  return locked(async tx => {
+    const current = await fresh(tx, actor)
+    if (!ticketId) {
+      const ref = firestore.collection('tickets').doc(randomUUID())
+      const subject = text(data.subject, 100, 5)
+      tx.set(ref, { id: ref.id, accountId: actor.id, subject, body: text(data.body, 2000, 10), reply: '', closed: false, createdAt: new Date().toISOString() })
+      announce(tx, [actor.id], 'staff_queue', `Tiket diterima · ${subject}`)
+      return
+    }
+    ensure(staff(current), 'Akses khusus staf.', 403)
+    const ref = firestore.collection('tickets').doc(id(ticketId))
+    const snap = await tx.get(ref)
+    ensure(snap.exists, 'Tiket tidak ditemukan.', 404)
+    const ticket = snap.data() as { accountId: string; subject: string }
+    tx.update(ref, { reply: text(data.reply, 2000, 5), closed: data.closed === true })
+    announce(tx, [ticket.accountId], 'ticket', `Tiket diperbarui · ${ticket.subject}`)
+  })
+}
+
+function events(request: Request, actor: Actor, url: URL) {
+  const raw = request.headers.get('last-event-id') || url.searchParams.get('after') || '0'
+  let cursor = /^\d{1,16}$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : 0
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let closed = false
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const stop = () => { if (!closed) { closed = true; clearTimeout(timer); controller.close() } }
+      request.signal.addEventListener('abort', stop, { once: true })
+      const started = Date.now()
+      controller.enqueue(encoder.encode('retry: 5500\n\n'))
+      async function tick() {
+        if (closed) return
+        if (Date.now() - started > 24000) return stop()
+        try {
+          await sweepExpiredPending()
+          const accSnap = await firestore.collection('accounts').doc(actor.id).get()
+          const session = accSnap.data() as Account | undefined
+          if (!session || session.suspended || session.role !== actor.role) return stop()
+          const rows = (await getActivityForActor(actor, cursor)).sort((a, b) => a.id - b.id)
+          if (closed) return
+          if (rows.length) {
+            cursor = rows.at(-1)!.id
+            controller.enqueue(encoder.encode(`id: ${cursor}\nevent: update\ndata: ${JSON.stringify(rows)}\n\n`))
+          } else controller.enqueue(encoder.encode(': idle\n\n'))
+          timer = setTimeout(tick, 4000)
+        } catch { stop() }
+      }
+      void tick()
+    },
+    cancel() { closed = true; clearTimeout(timer) },
+  })
+  return new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'private, no-store, no-transform', 'X-Accel-Buffering': 'no' } })
+}
+
+async function csv(actor: Actor) {
+  ensure(actor.admin, 'Akses khusus admin.', 403)
+  const snap = await firestore.collection('transactions').orderBy('createdAt', 'asc').limit(5000).get()
+  const lines = ['id,jenis,status,nominal_idr,biaya_idr,komisi_idr,dibuat']
+  for (const doc of snap.docs) {
+    const row = doc.data() as Deal
+    lines.push([row.id, row.kind, row.status, row.amount, row.fee, row.commission, row.createdAt].join(','))
+  }
+  return new Response(lines.join('\r\n') + '\r\n', {
+    headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="jokihub-transaksi.csv"', 'Cache-Control': 'private, no-store' },
+  })
+}
+
+async function tiktokStart(url: URL) {
+  const clientKey = process.env.TIKTOK_CLIENT_KEY?.trim()
+  if (!clientKey) {
+    const back = new URL('/', url.origin)
+    back.searchParams.set('auth_error', 'Login TikTok belum dikonfigurasi (TIKTOK_CLIENT_KEY).')
+    return Response.redirect(back.toString(), 302)
+  }
+  const state = randomBytes(16).toString('hex')
+  const verifier = randomBytes(32).toString('base64url')
+  const challenge = createHash('sha256').update(verifier).digest('base64url')
+  const redirectUri = `${url.origin}/api/auth/tiktok/callback`
+  const authUrl = new URL('https://www.tiktok.com/v2/auth/authorize/')
+  authUrl.searchParams.set('client_key', clientKey)
+  authUrl.searchParams.set('scope', 'user.info.basic')
+  authUrl.searchParams.set('response_type', 'code')
+  authUrl.searchParams.set('redirect_uri', redirectUri)
+  authUrl.searchParams.set('state', state)
+  authUrl.searchParams.set('code_challenge', challenge)
+  authUrl.searchParams.set('code_challenge_method', 'S256')
+  const cookieVal = encodeURIComponent(JSON.stringify({ state, verifier }))
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: authUrl.toString(),
+      'Set-Cookie': `jokihub_tiktok_state=${cookieVal}; Path=/api/auth/tiktok; HttpOnly; SameSite=Lax; Secure; Max-Age=600`,
+    },
+  })
+}
+
+async function tiktokCallback(request: Request, url: URL) {
+  const fail = (message: string) => {
+    const back = new URL('/', url.origin)
+    back.searchParams.set('auth_error', message)
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: back.toString(),
+        'Set-Cookie': 'jokihub_tiktok_state=; Path=/api/auth/tiktok; HttpOnly; SameSite=Lax; Secure; Max-Age=0',
+      },
+    })
+  }
+  const code = url.searchParams.get('code')
+  const state = url.searchParams.get('state')
+  const errDesc = url.searchParams.get('error_description') || url.searchParams.get('error')
+  if (errDesc) return fail('Login TikTok dibatalkan atau ditolak.')
+  if (!code || !state) return fail('Parameter callback TikTok tidak lengkap.')
+
+  const cookies = parseCookies(request.headers.get('cookie'))
+  let saved: { state?: string; verifier?: string } = {}
+  try { saved = JSON.parse(cookies.jokihub_tiktok_state || '{}') } catch {}
+  if (!saved.state || saved.state !== state || !saved.verifier) return fail('Sesi login TikTok tidak valid atau kedaluwarsa.')
+
+  const clientKey = process.env.TIKTOK_CLIENT_KEY?.trim()
+  const clientSecret = process.env.TIKTOK_CLIENT_SECRET?.trim()
+  if (!clientKey || !clientSecret) return fail('Konfigurasi TikTok server belum lengkap.')
+
+  const tokenRes = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_key: clientKey,
+      client_secret: clientSecret,
+      code,
+      grant_type: 'authorization_code',
+      redirect_uri: `${url.origin}/api/auth/tiktok/callback`,
+      code_verifier: saved.verifier,
+    }),
+    signal: AbortSignal.timeout(8000),
+  }).catch(() => null)
+
+  const tokenData = tokenRes ? await tokenRes.json().catch(() => null) as { access_token?: string; open_id?: string; error?: string } | null : null
+  if (!tokenRes?.ok || !tokenData?.access_token) return fail('Gagal menukar token otorisasi TikTok.')
+
+  const infoRes = await fetch('https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,display_name,avatar_url', {
+    headers: { Authorization: `Bearer ${tokenData.access_token}` },
+    signal: AbortSignal.timeout(8000),
+  }).catch(() => null)
+
+  const infoJson = infoRes ? await infoRes.json().catch(() => null) as { data?: { user?: { open_id?: string; display_name?: string } } } | null : null
+  const openId = infoJson?.data?.user?.open_id || tokenData.open_id
+  if (!openId) return fail('Tidak dapat membaca ID pengguna TikTok.')
+
+  const safeId = openId.replace(/[^a-zA-Z0-9_-]/g, '')
+  const uid = `tiktok_${safeId}`.slice(0, 128)
+  const displayName = (infoJson?.data?.user?.display_name || 'Pengguna TikTok').trim().slice(0, 65)
+  const syntheticEmail = `${uid}@tiktok.jokihub.local`
+
+  const existing = await adminAuth.getUser(uid).catch(() => null)
+  if (!existing) {
+    await adminAuth.createUser({ uid, email: syntheticEmail, emailVerified: true, displayName })
+  } else if (existing.displayName !== displayName) {
+    await adminAuth.updateUser(uid, { displayName })
+  }
+  const customToken = await adminAuth.createCustomToken(uid, { provider: 'tiktok', tiktokOpenId: openId })
+  const dest = new URL('/', url.origin)
+  dest.searchParams.set('tiktok_token', customToken)
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: dest.toString(),
+      'Set-Cookie': 'jokihub_tiktok_state=; Path=/api/auth/tiktok; HttpOnly; SameSite=Lax; Secure; Max-Age=0',
+    },
+  })
+}
+
+const dashboardPaths = ['dashboard', 'transactions', 'profile', 'presence', 'listings', 'verification', 'events', 'notifications', 'tickets', 'admin']
+
+export default async function handler(request: Request, context: Context) {
+  const url = new URL(request.url)
+  const [, , route, param, extension, extra] = url.pathname.split('/')
+  const method = request.method
+  try {
+    if (method === 'POST') ensure(request.headers.get('origin') === url.origin, 'Asal permintaan tidak valid.', 403)
+
+    if (route === 'auth') {
+      if (param === 'config' && method === 'GET') {
+        const marketConfig = await configuration().catch(() => null)
+        const customAuthDomain = marketConfig?.customAuthDomain?.trim() || ''
+        return json({
+          firebase: {
+            apiKey: process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '',
+            authDomain: customAuthDomain || process.env.FIREBASE_AUTH_DOMAIN || process.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+            projectId: process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '',
+            storageBucket: process.env.FIREBASE_STORAGE_BUCKET || process.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+            messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+            appId: process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || '',
+          },
+          tiktokEnabled: !!(process.env.TIKTOK_CLIENT_KEY?.trim() && process.env.TIKTOK_CLIENT_SECRET?.trim()),
+        })
+      }
+      if (param === 'tiktok' && !extension && method === 'GET') return tiktokStart(url)
+      if (param === 'tiktok' && extension === 'callback' && method === 'GET') return tiktokCallback(request, url)
+      if (param === 'session' && method === 'POST') {
+        const data = await fields(request)
+        const cookieFlags = url.protocol === 'https:' ? 'Path=/api; HttpOnly; SameSite=None; Secure' : 'Path=/api; HttpOnly; SameSite=Lax'
+        if (!data.token) {
+          return json({ ok: true }, 200, { 'Set-Cookie': `jokihub_session=; ${cookieFlags}; Max-Age=0` })
+        }
+        const token = text(data.token, 4096, 20)
+        await adminAuth.verifyIdToken(token)
+        return json({ ok: true }, 200, { 'Set-Cookie': `jokihub_session=${encodeURIComponent(token)}; ${cookieFlags}; Max-Age=3600` })
+      }
+      throw new Problem('Halaman tidak ditemukan.', 404)
+    }
+
+    if (!param && route === 'catalog' && method === 'GET') return json(await catalog())
+    if (route === 'joki' && param && !extension && method === 'GET') {
+      const slug = slugify(param)
+      const findSeller = async () => {
+        try {
+          const snap = await firestore.collection('accounts')
+            .where('slug', '==', slug)
+            .where('role', '==', 'booster')
+            .where('kyc', '==', 'approved')
+            .where('suspended', '==', false)
+            .limit(1)
+            .get()
+          return snap.docs[0]?.data() as Account | undefined
+        } catch (error) {
+          if (!isMissingIndexError(error)) throw error
+          const snap = await firestore.collection('accounts').where('slug', '==', slug).get()
+          return snap.docs
+            .map(d => d.data() as Account)
+            .find(s => s.role === 'booster' && s.kyc === 'approved' && !s.suspended)
+        }
+      }
+      const seller = await findSeller()
+      ensure(seller, 'Profil penjoki tidak ditemukan.', 404)
+      const getSellerListings = async () => {
+        try {
+          const snap = await firestore.collection('listings').where('sellerId', '==', seller.id).where('active', '==', true).orderBy('createdAt', 'desc').get()
+          return snap.docs.map(d => d.data() as Listing)
+        } catch (error) {
+          if (!isMissingIndexError(error)) throw error
+          const snap = await firestore.collection('listings').where('sellerId', '==', seller.id).get()
+          return snap.docs
+            .map(d => d.data() as Listing)
+            .filter(l => l.active)
+            .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+        }
+      }
+      const getSellerReviews = async () => {
+        try {
+          const snap = await firestore.collection('reviews').where('sellerId', '==', seller.id).orderBy('createdAt', 'desc').limit(100).get()
+          return snap.docs.map(d => d.data())
+        } catch (error) {
+          if (!isMissingIndexError(error)) throw error
+          const snap = await firestore.collection('reviews').where('sellerId', '==', seller.id).get()
+          return snap.docs
+            .map(d => d.data())
+            .sort((a, b) => ((b.createdAt as string) || '').localeCompare((a.createdAt as string) || ''))
+            .slice(0, 100)
+        }
+      }
+      const [listingRows, ratingRows] = await Promise.all([getSellerListings(), getSellerReviews()])
+      const sellerOnline = isAccountOnline(seller)
+      const services = listingRows.map(l => ({
+        id: l.id, game: l.game, category: l.category, title: l.title, description: l.description, price: l.price, durationHours: l.durationHours, seller: seller.name, slug: seller.slug, online: sellerOnline, lastSeenAt: seller.lastSeenAt || null,
+      }))
+      const ratings = ratingRows.map(r => ({ rating: r.rating, body: r.body, created: r.createdAt }))
+      return json({ name: seller.name, slug: seller.slug, bio: seller.bio, phone: seller.phone, whatsapp: seller.whatsapp, telegram: seller.telegram, online: sellerOnline, lastSeenAt: seller.lastSeenAt || null, listings: services, reviews: ratings })
+    }
+
+    ensure(dashboardPaths.includes(route) && !extra, 'Halaman tidak ditemukan.', 404)
+    const auth = await identity(request, url)
+    ensure(auth, 'Masuk dengan akun terverifikasi untuk melanjutkan.', 401)
+    const actor = await onboard(auth, method === 'POST' && route === 'dashboard' ? (await fields(request)).referral : null)
+    ensure(!actor.suspended, 'Akun Anda ditangguhkan. Hubungi pengelola marketplace.', 403)
+
+    if (route === 'verification') {
+      const production = context.deploy?.context === 'production' || process.env.NODE_ENV === 'production'
+      if (param && extension === 'document' && method === 'GET') return await viewIdentity(actor, param, url.searchParams, production)
+      if (param && extension === 'preview' && method === 'POST') return json(await identityPreview(actor, param, production))
+      if (!param && !extension && method === 'POST') {
+        await uploadIdentity(actor, request, production)
+        return json({ ok: true }, 201)
+      }
+      if (param && extension === 'review' && method === 'POST') {
+        ensure(actor.admin, 'Akses khusus admin.', 403)
+        await reviewIdentity(actor, param, await fields(request), production)
+        return json({ ok: true })
+      }
+      throw new Problem('Halaman tidak ditemukan.', 404)
+    }
+
+    if (route === 'dashboard' && !param && (method === 'GET' || method === 'POST')) return json(await dashboard(actor))
+    if (route === 'events' && !param && method === 'GET') return events(request, actor, url)
+    if (route === 'admin' && param === 'export' && method === 'GET') return csv(actor)
+    if (route === 'transactions' && param && method === 'GET' && !extension) return json(await dealDetails(actor, param, url.searchParams.get('before')))
+    if (route === 'transactions' && param && extension === 'proof' && method === 'GET') {
+      ensure(actor.admin || !staff(actor), 'Akses bukti pembayaran dibatasi.', 403)
+      const deal = await getDeal(param, actor)
+      ensure(deal.proofType, 'Bukti pembayaran belum tersedia.', 404)
+      const file = bucket().file(`payment-proofs/${deal.id}`)
+      const [exists] = await file.exists()
+      ensure(exists, 'Bukti pembayaran tidak ditemukan.', 404)
+      const stream = Readable.toWeb(file.createReadStream()) as ReadableStream
+      return new Response(stream, {
+        headers: { 'Content-Type': deal.proofType, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox" },
+      })
+    }
+
+    ensure(method === 'POST', 'Metode tidak didukung.', 405)
+    if (route === 'transactions' && param && extension === 'proof') {
+      ensure(Number(request.headers.get('content-length') || '0') < 3300000, 'Ukuran bukti maksimal 3 MB.', 413)
+      const form = await request.formData()
+      const file = form.get('proof')
+      ensure(file instanceof File, 'Pilih gambar bukti pembayaran.')
+      await uploadProof(actor, param, file, form.get('reference'))
+      return json({ ok: true })
+    }
+
+    const data = await fields(request)
+    if (route === 'transactions' && !param) return json(await createDeal(actor, data), 201)
+    if (route === 'transactions' && param && extension === 'chat') await sendMessage(actor, param, data)
+    else if (route === 'transactions' && param && !extension) await updateDeal(actor, param, data)
+    else if (route === 'profile' && !param) await profile(actor, data)
+    else if (route === 'presence' && !param) await updatePresence(actor, data)
+    else if (route === 'notifications' && param === 'read') await markNotificationsRead(actor, data)
+    else if (route === 'listings' && !param) await saveListing(actor, data)
+    else if (route === 'tickets' && !extension) await ticketAction(actor, data, param)
+    else if (route === 'admin' && param === 'accounts') await moderation(actor, data)
+    else if (route === 'admin' && param === 'settings') await storeSettings(actor, data)
+    else throw new Problem('Halaman tidak ditemukan.', 404)
+    return json({ ok: true })
+  } catch (error) {
+    if (error instanceof Problem) return json({ error: error.message }, error.status)
+    if (error instanceof SyntaxError) return json({ error: 'Format data tidak valid.' }, 400)
+    if (isFirestoreSetupError(error)) {
+      return json({ error: 'Database Firestore belum diaktifkan pada proyek Firebase.' }, 503)
+    }
+    const msg = error instanceof Error ? error.message : 'UNEXPECTED'
+    console.error(`JokiHub API error [${route}]: ${msg}`)
+    return json({ error: 'Layanan sedang tidak tersedia. Silakan coba kembali.' }, 503)
+  }
+}
