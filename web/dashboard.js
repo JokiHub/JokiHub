@@ -20,6 +20,7 @@ let active
 let recoverTimer
 let countdownTimer
 let expiringRefresh = false
+let lastExpiredRefreshAt = 0
 
 export function pause(reset = false) {
   generation++
@@ -29,6 +30,7 @@ export function pause(reset = false) {
   clearInterval(countdownTimer)
   countdownTimer = null
   expiringRefresh = false
+  lastExpiredRefreshAt = 0
   active = null
   if (reset) document.querySelector('.bell')?.classList.remove('unread')
 }
@@ -54,8 +56,9 @@ function tickCountdowns() {
     el.textContent = diff > 0 ? formatCountdown(diff) : '00:00'
     if (diff <= 0) anyExpired = true
   }
-  if (anyExpired && active && !expiringRefresh) {
+  if (anyExpired && active && !expiringRefresh && now - lastExpiredRefreshAt > 15000) {
     expiringRefresh = true
+    lastExpiredRefreshAt = now
     const state = active
     const hasDraft = document.activeElement?.matches('input, textarea, select') || document.querySelector('#modal').open
     void load(state, hasDraft).then(() => {
@@ -82,9 +85,12 @@ export async function start(path, context) {
 }
 
 async function load(state, preserve = false) {
-  const referral = sessionStorage.getItem('rankforge-referral')
+  const referral = localStorage.getItem('jokihub-referral') || sessionStorage.getItem('rankforge-referral')
   state.snapshot = await api('dashboard', referral ? { referral } : undefined)
-  if (referral) sessionStorage.removeItem('rankforge-referral')
+  if (referral) {
+    localStorage.removeItem('jokihub-referral')
+    sessionStorage.removeItem('rankforge-referral')
+  }
   if (active !== state) return
   state.context.onAccount(state.snapshot.actor)
   state.context.onAlerts?.(state.snapshot.alerts, state.snapshot.unreadAlerts ?? 0)
@@ -119,7 +125,7 @@ function connect(state) {
     recoverTimer = setTimeout(async () => {
       if (active !== state || stream?.readyState === EventSource.OPEN) return
       try { await load(state, true); if (active === state && !document.activeElement?.matches('input,textarea,select') && !document.querySelector('#modal').open) render(state) } catch {}
-    }, 8000)
+    }, 30000)
   }
 }
 
@@ -134,14 +140,52 @@ function transactionList(items, tab, staffView = false) {
   }).join('')}</div>`
 }
 
+const referralRoleLabels = { user: 'Pemain', booster: 'Penjoki', merchant: 'Merchant' }
+
+function topReferrersPanel(snapshot) {
+  const rows = snapshot.topReferrers || []
+  const body = rows.length
+    ? `<div class="top-referrers-list">${rows.map((item, idx) => {
+      const rank = idx + 1
+      const isSelf = item.id === snapshot.actor.id
+      return `<div class="transaction-row top-referrer-row ${isSelf ? 'mine' : ''}">
+        <span class="rank-badge rank-${rank <= 3 ? rank : 'other'}">#${rank}</span>
+        <div class="row-main">
+          <strong>${esc(item.name)}${isSelf ? ' <span class="status-badge completed">Anda</span>' : ''}</strong>
+          <small>${esc(referralRoleLabels[item.role] || item.role)} · ${esc(item.totalReferrals)} undangan terdaftar · Komisi ${rupiah(item.commissionTotal)}</small>
+        </div>
+        <span class="top-referrer-score"><strong>${esc(item.successfulReferrals)}</strong><small>berhasil</small></span>
+      </div>`
+    }).join('')}</div>`
+    : boxEmpty('Belum ada Top Referrers', 'Bagikan tautan referral untuk masuk peringkat komunitas JokiHub.', 'gift')
+  return panel('Top Referrers', body, 'Peringkat pengguna dengan referral berhasil terbanyak (terverifikasi atau telah bertransaksi).')
+}
+
+function invitedUsersPanel(snapshot) {
+  const list = snapshot.invitedUsers || []
+  const count = snapshot.referralCount ?? list.length
+  const body = list.length
+    ? `<div class="transaction-list">${list.map(u => `<div class="transaction-row">
+      <span class="feature-icon">${icon('user')}</span>
+      <div class="row-main">
+        <strong>${esc(u.name)}</strong>
+        <small>${esc(referralRoleLabels[u.role] || u.role)} · Bergabung ${date(u.createdAt)}</small>
+      </div>
+      ${badge(kycLabels[u.kyc] || u.kyc, u.kyc === 'approved' ? 'completed' : u.kyc === 'pending' ? 'pending' : '')}
+    </div>`).join('')}</div>`
+    : boxEmpty('Belum ada teman yang diundang', 'Bagikan kode atau tautan referral kamu untuk mulai menambah daftar referral.', 'users')
+  return panel(`Daftar Referral (${count})`, body, 'Pengguna yang mendaftar menggunakan kode atau tautan undanganmu.')
+}
+
 function summary(snapshot) {
   const { actor, deals, referrals, info } = snapshot
   const staff = isStaff(actor)
   const stats = staff ? [ ['Pesanan aktif', deals.filter(item => item.kind === 'order' && !['completed','cancelled'].includes(item.status)).length, 'package'], ['Banding terbuka', deals.filter(item => item.status === 'disputed').length, 'alert'], ['Transfer menunggu', deals.filter(item => item.kind !== 'order' && item.status === 'pending').length, 'wallet'] ]
-    : [['Saldo tersedia', rupiah(actor.available), 'wallet'], ['Saldo ditahan', rupiah(actor.held), 'shield'], actor.role === 'merchant' ? ['Transfer aktif', deals.filter(item => item.kind !== 'order' && !['completed','cancelled'].includes(item.status)).length, 'receipt'] : ['Komisi referral', rupiah(referrals), 'gift']]
+    : [['Saldo tersedia', rupiah(actor.available), 'wallet'], ['Saldo ditahan', rupiah(actor.held), 'shield'], ['Komisi referral', rupiah(referrals), 'gift'], ['Jumlah referral', `${snapshot.referralCount ?? 0} orang`, 'users']]
   return `<div class="stats-grid">${stats.map(([label, value, glyph]) => `<article class="stat-tile"><span class="feature-icon">${icon(glyph)}</span><small>${label}</small><strong>${value}</strong></article>`).join('')}</div>
     ${!staff && !info.cashEnabled ? notice('Transfer bank belum diaktifkan. Jangan mengirim uang ke rekening mana pun atas nama JokiHub.') : ''}
-    ${panel('Transaksi terbaru', transactionList(deals.slice(0, 8), 'pesanan', staff))}`
+    ${panel('Transaksi terbaru', transactionList(deals.slice(0, 8), 'pesanan', staff))}
+    ${!staff ? topReferrersPanel(snapshot) : ''}`
 }
 
 function merchantContactLinks(merchant) {
@@ -265,7 +309,10 @@ function listingView(snapshot) {
 
 function referralView(snapshot) {
   const invite = `${location.origin}/?ref=${snapshot.actor.referralCode}`
-  return panel('Undang Teman', `<div class="stat-tile"><small>Total komisi tercatat</small><strong>${rupiah(snapshot.referrals)}</strong></div><p>Komisi ${(snapshot.info.referralBps / 100).toLocaleString('id-ID')}% dihitung dari pesanan jasa yang diselesaikan oleh teman undangan. Deposit dan penarikan tidak menghasilkan komisi.</p><div class="invite-link"><input readonly value="${esc(invite)}" aria-label="Tautan referral">${button('Salin Tautan', 'dash-copy', 'primary', 'gift')}</div>`)
+  const count = snapshot.referralCount ?? (snapshot.invitedUsers?.length || 0)
+  return `${panel('Undang Teman', `<div class="stats-grid referral-stats"><div class="stat-tile"><small>Total komisi tercatat</small><strong>${rupiah(snapshot.referrals)}</strong></div><div class="stat-tile"><small>Jumlah referral</small><strong>${esc(count)} orang</strong></div><div class="stat-tile"><small>Kode referral saya</small><strong>${esc(snapshot.actor.referralCode)}</strong></div></div><p>Pemain, penjoki, dan merchant sama-sama dapat membagikan tautan referral. Komisi ${(snapshot.info.referralBps / 100).toLocaleString('id-ID')}% dihitung dari pesanan jasa yang diselesaikan oleh teman undangan. Deposit dan penarikan tidak menghasilkan komisi.</p><div class="invite-link"><input readonly value="${esc(invite)}" aria-label="Tautan referral">${button('Salin Tautan', 'dash-copy', 'primary', 'gift')}</div>`)}
+    ${invitedUsersPanel(snapshot)}
+    ${topReferrersPanel(snapshot)}`
 }
 
 function ticketView(snapshot) {
@@ -300,7 +347,7 @@ function render(state) {
     if (['akun','laporan','pengaturan'].includes(name)) return actor.role === 'admin'
     if (name === 'layanan') return actor.role === 'booster'
     if (name === 'verifikasi') return actor.role !== 'assistant'
-    if (name === 'referral') return !staff && actor.role !== 'merchant'
+    if (name === 'referral') return !staff
     return true
   })
   const views = { beranda: summary, dompet: wallet, pesanan: () => panel(staff ? 'Semua Pesanan & Banding' : 'Pesanan Joki', transactionList(snapshot.deals.filter(item => item.kind === 'order'), 'pesanan', staff)), layanan: listingView, referral: referralView, aktivitas: () => panel('Notifikasi & Riwayat Aktivitas', snapshot.alerts.length ? `<div class="transaction-list">${snapshot.alerts.map(item => `<div class="transaction-row"><span class="feature-icon">${icon(item.kind === 'message' ? 'message' : 'bell')}</span><span class="row-main"><strong>${esc(item.label)}</strong><small>${date(item.created)}</small></span></div>`).join('')}</div>` : boxEmpty('Belum ada aktivitas', 'Pemberitahuan dan perubahan akun muncul di sini.', 'bell')), profil: profile, bantuan: ticketView, akun: accountsView, laporan: financialView, pengaturan: settingsView }

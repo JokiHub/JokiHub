@@ -7,8 +7,34 @@ const root = document.querySelector('#app')
 const dialog = document.querySelector('#modal')
 const navRole = { admin: 'Admin', assistant: 'Asisten', merchant: 'Merchant', booster: 'Penjoki', user: 'Pemain' }
 const model = { listings: samples, game: 'all', category: 'all', search: '', sort: 'new', user: null, actor: null, actorId: null, promo: '', showAll: false, mobile: false, ready: false, alerts: [], unreadAlerts: 0 }
+function extractReferralCode(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  let candidate = trimmed
+  try {
+    if (trimmed.includes('://') || trimmed.includes('ref=')) {
+      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://jokihub.local/${trimmed.replace(/^\/+/, '')}`)
+      candidate = parsed.searchParams.get('ref') || ''
+    }
+  } catch {}
+  return /^[a-f\d]{10}$/i.test(candidate) ? candidate.toLowerCase() : ''
+}
+function getStoredReferral() {
+  return extractReferralCode(localStorage.getItem('jokihub-referral') || sessionStorage.getItem('rankforge-referral') || '')
+}
+function setStoredReferral(raw) {
+  const code = extractReferralCode(raw)
+  if (code) {
+    localStorage.setItem('jokihub-referral', code)
+    sessionStorage.setItem('rankforge-referral', code)
+  } else {
+    localStorage.removeItem('jokihub-referral')
+    sessionStorage.removeItem('rankforge-referral')
+  }
+  return code
+}
 const referral = new URLSearchParams(location.search).get('ref')
-if (referral && /^[a-f\d]{10}$/i.test(referral)) sessionStorage.setItem('rankforge-referral', referral)
+if (referral) setStoredReferral(referral)
 let collection = 0
 let selectedOrder = null
 let intendedRoute = null
@@ -94,11 +120,11 @@ function stopHeartbeat() {
   heartbeatTimer = null
 }
 
-function startHeartbeat() {
+function startHeartbeat(skipImmediate = false) {
   stopHeartbeat()
   if (!model.user) return
-  pingPresence()
-  heartbeatTimer = setInterval(pingPresence, 45000)
+  if (!skipImmediate) pingPresence()
+  heartbeatTimer = setInterval(pingPresence, 120000)
 }
 
 document.addEventListener('visibilitychange', () => {
@@ -115,7 +141,7 @@ async function syncAlerts() {
     model.unreadAlerts = snap.unreadAlerts ?? 0
     updateBell()
     startGlobalStream()
-    startHeartbeat()
+    startHeartbeat(true)
   } catch {}
 }
 
@@ -284,16 +310,58 @@ function openAuth(mode, inviteToken) {
   const [title, label] = modes[mode]
   const email = ['login', 'signup', 'forgot'].includes(mode)
   const social = ['login', 'signup'].includes(mode)
+  const storedCode = social ? getStoredReferral() : ''
+  const referralField = social
+    ? `${field('Kode referral (opsional)', input('referral', { value: storedCode, length: 120, required: false, placeholder: 'Kosongkan jika tanpa referral' }), '<div class="referral-lookup" id="referral-lookup" aria-live="polite"></div>')}`
+    : ''
   const element = modal(title, `<p>${mode === 'forgot' ? 'Masukkan email akunmu untuk meminta tautan pemulihan.' : 'Satu akun untuk menjelajah, memesan, dan mengelola layanan.'}</p>
   ${social ? `<div class="social-auth"><div class="social-buttons" id="social-buttons"></div><div class="auth-divider"><span>atau dengan email</span></div></div>` : ''}
-  <form class="form" data-form="auth">${mode === 'signup' ? field('Nama panggilan', input('name', { length: 65, placeholder: 'Nama di JokiHub', extra: 'autocomplete="nickname"' })) : ''}${email ? field('Email', input('email', { type: 'email', placeholder: 'nama@email.com', extra: 'autocomplete="email"' })) : ''}${mode !== 'forgot' ? field('Kata sandi', input('password', { type: 'password', placeholder: 'Minimal 8 karakter', extra: `minlength="8" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}"` })) : ''}${submit(label)}</form>
+  <form class="form" data-form="auth">${mode === 'signup' ? field('Nama panggilan', input('name', { length: 65, placeholder: 'Nama di JokiHub', extra: 'autocomplete="nickname"' })) : ''}${email ? field('Email', input('email', { type: 'email', placeholder: 'nama@email.com', extra: 'autocomplete="email"' })) : ''}${mode !== 'forgot' ? field('Kata sandi', input('password', { type: 'password', placeholder: 'Minimal 8 karakter', extra: `minlength="8" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}"` })) : ''}${referralField}${submit(label)}</form>
   ${social ? `<div class="auth-links">${mode === 'login' ? '<button class="link-btn" data-action="forgot">Lupa kata sandi?</button><button class="link-btn" data-action="signup">Buat akun baru</button>' : '<button class="link-btn" data-action="login">Sudah punya akun? Masuk</button>'}</div>` : ''}`, 'AKUN JOKIHUB')
   if (social) {
     const socialBox = element.querySelector('#social-buttons')
     const verb = mode === 'signup' ? 'Daftar' : 'Masuk'
     socialBox.innerHTML = `<button type="button" class="btn secondary social-btn" data-action="oauth:google">${googleSvg} ${verb} dengan Google</button>${isTikTokEnabled() ? `<button type="button" class="btn secondary social-btn tiktok" data-action="oauth:tiktok">${tiktokSvg} ${verb} dengan TikTok</button>` : ''}`
+    const refInput = element.querySelector('input[name="referral"]')
+    const refLookupBox = element.querySelector('#referral-lookup')
+    let lookupTimer = null
+    let lookupSeq = 0
+    const refreshLookup = rawVal => {
+      clearTimeout(lookupTimer)
+      const trimmed = String(rawVal || '').trim()
+      if (!trimmed) {
+        setStoredReferral('')
+        if (refLookupBox) refLookupBox.innerHTML = ''
+        return
+      }
+      const code = extractReferralCode(trimmed)
+      if (!code) {
+        if (refLookupBox) refLookupBox.innerHTML = '<span class="referral-lookup-miss">Masukkan 10 karakter kode referral atau tempel tautan undangan.</span>'
+        return
+      }
+      setStoredReferral(code)
+      const seq = ++lookupSeq
+      if (refLookupBox) refLookupBox.innerHTML = '<span class="referral-lookup-miss">Memeriksa referral...</span>'
+      lookupTimer = setTimeout(() => {
+        void api(`referral/lookup?code=${encodeURIComponent(code)}`).then(res => {
+          if (seq !== lookupSeq || !refLookupBox) return
+          if (res.valid && res.name) {
+            refLookupBox.innerHTML = `<span class="referral-name-badge">Diundang oleh: <strong>${esc(res.name)}</strong></span>`
+          } else {
+            refLookupBox.innerHTML = '<span class="referral-lookup-miss">Kode referral tidak ditemukan.</span>'
+          }
+        }).catch(() => {
+          if (seq === lookupSeq && refLookupBox) refLookupBox.innerHTML = ''
+        })
+      }, 220)
+    }
+    if (refInput) {
+      refInput.addEventListener('input', () => refreshLookup(refInput.value))
+      if (storedCode) refreshLookup(storedCode)
+    }
   }
   bindForms(element, { auth: async data => {
+    if (social) setStoredReferral(data.referral)
     if (mode === 'login') model.user = await emailLogin(data.email, data.password)
     else if (mode === 'signup') {
       await emailSignup(data.email, data.password, data.name)
@@ -308,9 +376,9 @@ function openAuth(mode, inviteToken) {
 
 async function afterLogin() {
   if (!model.user) return
-  const key = sessionStorage.getItem('rankforge-referral')
+  const key = getStoredReferral()
   if (key) {
-    try { await api('dashboard', { referral: key }); sessionStorage.removeItem('rankforge-referral') } catch {}
+    try { await api('dashboard', { referral: key }); setStoredReferral('') } catch {}
   }
   dialog.close()
   const storedRoute = sessionStorage.getItem('rankforge-route')
@@ -320,7 +388,10 @@ async function afterLogin() {
   selectedOrder = null
   intendedRoute = null
   if (service) { shell(); browse(); showService(service); void syncAlerts() }
-  else navigate(route)
+  else {
+    startHeartbeat(!!key)
+    navigate(route)
+  }
 }
 
 function dashboardAt(tab) {
@@ -360,6 +431,8 @@ document.addEventListener('click', event => {
   else if (action === 'order-login') { selectedOrder = item; openAuth('login') }
   else if (['login', 'signup', 'forgot'].includes(action)) openAuth(action)
   else if (action === 'oauth') {
+    const refInput = dialog.querySelector('input[name="referral"]')
+    if (refInput) setStoredReferral(refInput.value)
     if (item === 'google') {
       target.disabled = true
       const formErr = dialog.querySelector('.form-error')
@@ -439,12 +512,12 @@ void (async () => {
   }
   model.ready = true
   if (authError) toast(authError)
-  if (model.user && (tiktokToken || sessionStorage.getItem('rankforge-referral'))) await afterLogin()
+  if (model.user && (tiktokToken || getStoredReferral())) await afterLogin()
   else {
     await drawRoute()
     if (model.user) {
-      startHeartbeat()
       if (!location.pathname.startsWith('/dashboard')) void syncAlerts()
+      else startHeartbeat(true)
     }
   }
 })()

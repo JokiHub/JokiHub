@@ -130,6 +130,13 @@ export function isFirestoreSetupError(error: unknown) {
   )
 }
 
+export function isFirestoreQuotaError(error: unknown) {
+  if (!error || typeof error !== 'object') return false
+  const e = error as { code?: unknown; message?: unknown }
+  const msg = typeof e.message === 'string' ? e.message : ''
+  return e.code === 8 || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota exceeded')
+}
+
 export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export const uidPattern = /^[a-zA-Z0-9:_-]{6,128}$/
 export function id(value: unknown) {
@@ -154,7 +161,8 @@ export function slugify(value: string) {
 
 export const staff = (actor: Actor) => actor.admin || actor.role === 'assistant'
 export const member = (actor: Actor) => !staff(actor) && (actor.role === 'user' || actor.role === 'booster')
-export const PRESENCE_TTL_MS = 3 * 60 * 1000
+export const canRefer = (acc?: Pick<Account, 'role' | 'suspended'> | null) => !!acc && !acc.suspended && ['user', 'booster', 'merchant'].includes(acc.role)
+export const PRESENCE_TTL_MS = 4 * 60 * 1000
 export function isAccountOnline(acc?: Pick<Account, 'lastSeenAt'> | null, now = Date.now()) {
   if (!acc?.lastSeenAt) return false
   const seen = new Date(acc.lastSeenAt).getTime()
@@ -172,17 +180,28 @@ export async function fresh(tx: FirestoreTx, actor: Actor): Promise<Actor> {
   return { ...account, admin: actor.admin }
 }
 
+const CONFIG_TTL_MS = 30_000
+let cachedConfig: { data: MarketSettings; expiresAt: number } | null = null
+export function invalidateConfigCache() { cachedConfig = null }
+
 export async function configuration(tx?: FirestoreTx): Promise<MarketSettings> {
+  if (!tx && cachedConfig && Date.now() < cachedConfig.expiresAt) return cachedConfig.data
   const ref = firestore.collection('settings').doc('market')
   const snap = tx ? await tx.get(ref) : await ref.get()
   const stored = snap.data() as (Partial<MarketSettings> & { roleSwitchHours?: number }) | undefined
-  if (!stored) return defaults
-  const roleSwitchDays = typeof stored.roleSwitchDays === 'number'
-    ? stored.roleSwitchDays
-    : typeof stored.roleSwitchHours === 'number'
-      ? Math.max(0, Math.round(stored.roleSwitchHours / 24))
-      : defaults.roleSwitchDays
-  return { ...defaults, ...stored, roleSwitchDays }
+  let resolved: MarketSettings
+  if (!stored) {
+    resolved = defaults
+  } else {
+    const roleSwitchDays = typeof stored.roleSwitchDays === 'number'
+      ? stored.roleSwitchDays
+      : typeof stored.roleSwitchHours === 'number'
+        ? Math.max(0, Math.round(stored.roleSwitchHours / 24))
+        : defaults.roleSwitchDays
+    resolved = { ...defaults, ...stored, roleSwitchDays }
+  }
+  if (!tx) cachedConfig = { data: resolved, expiresAt: Date.now() + CONFIG_TTL_MS }
+  return resolved
 }
 
 export function announce(tx: FirestoreTx, recipients: (string | null | undefined)[], kind: string, label: string, transactionId?: string) {
@@ -275,51 +294,71 @@ function settle(tx: FirestoreTx, deal: Deal, release: boolean, accountMap: Map<s
   }
 }
 
+const SWEEP_THROTTLE_MS = 30_000
+let lastSweepAt = 0
+let activeSweep: Promise<void> | null = null
+
 export async function sweepExpiredPending() {
-  const nowIso = new Date().toISOString()
-  let dueDocs: Array<{ ref: FirebaseFirestore.DocumentReference }>
-  try {
-    const dueSnap = await firestore.collection('transactions')
-      .where('status', '==', 'pending')
-      .where('expiresAt', '<=', nowIso)
-      .limit(20)
-      .get()
-    dueDocs = dueSnap.docs
-  } catch (error) {
-    if (!isMissingIndexError(error)) throw error
-    const pendingSnap = await firestore.collection('transactions')
-      .where('status', '==', 'pending')
-      .get()
-    dueDocs = pendingSnap.docs
-      .filter(doc => {
-        const d = doc.data() as Deal | undefined
-        return d && (!d.expiresAt || d.expiresAt <= nowIso)
+  if (Date.now() - lastSweepAt < SWEEP_THROTTLE_MS) return
+  if (activeSweep) return activeSweep
+  activeSweep = (async () => {
+    try {
+      const nowIso = new Date().toISOString()
+      let dueDocs: Array<{ ref: FirebaseFirestore.DocumentReference }>
+      try {
+        const dueSnap = await firestore.collection('transactions')
+          .where('status', '==', 'pending')
+          .where('expiresAt', '<=', nowIso)
+          .limit(20)
+          .get()
+        dueDocs = dueSnap.docs
+      } catch (error) {
+        if (!isMissingIndexError(error)) throw error
+        const pendingSnap = await firestore.collection('transactions')
+          .where('status', '==', 'pending')
+          .get()
+        dueDocs = pendingSnap.docs
+          .filter(doc => {
+            const d = doc.data() as Deal | undefined
+            return d && (!d.expiresAt || d.expiresAt <= nowIso)
+          })
+          .slice(0, 20)
+      }
+      lastSweepAt = Date.now()
+      if (!dueDocs.length) return
+      await locked(async tx => {
+        const deals: Deal[] = []
+        for (const doc of dueDocs) {
+          const snap = await tx.get(doc.ref)
+          const d = snap.data() as Deal | undefined
+          if (d && d.status === 'pending' && (!d.expiresAt || d.expiresAt <= nowIso)) deals.push(d)
+        }
+        if (!deals.length) return
+        const accountIds = [...new Set(deals.map(d => d.holderId).filter((x): x is string => !!x))]
+        const accountMap = new Map<string, Account>()
+        for (const aid of accountIds) {
+          const aSnap = await tx.get(firestore.collection('accounts').doc(aid))
+          if (aSnap.exists) accountMap.set(aid, aSnap.data() as Account)
+        }
+        const now = new Date().toISOString()
+        for (const deal of deals) {
+          settle(tx, deal, false, accountMap)
+          tx.update(firestore.collection('transactions').doc(deal.id), { status: 'cancelled', updatedAt: now })
+          tx.delete(activeGuardKey(deal))
+          announce(tx, [deal.requesterId, deal.partnerId, deal.operatorId], 'transaction', `${deal.title} dibatalkan otomatis (melewati batas waktu 15 menit).`, deal.id)
+        }
       })
-      .slice(0, 20)
-  }
-  if (!dueDocs.length) return
-  await locked(async tx => {
-    const deals: Deal[] = []
-    for (const doc of dueDocs) {
-      const snap = await tx.get(doc.ref)
-      const d = snap.data() as Deal | undefined
-      if (d && d.status === 'pending' && (!d.expiresAt || d.expiresAt <= nowIso)) deals.push(d)
+    } catch (error) {
+      if (isFirestoreQuotaError(error) || isFirestoreSetupError(error)) {
+        lastSweepAt = Date.now()
+        return
+      }
+      throw error
+    } finally {
+      activeSweep = null
     }
-    if (!deals.length) return
-    const accountIds = [...new Set(deals.map(d => d.holderId).filter((x): x is string => !!x))]
-    const accountMap = new Map<string, Account>()
-    for (const aid of accountIds) {
-      const aSnap = await tx.get(firestore.collection('accounts').doc(aid))
-      if (aSnap.exists) accountMap.set(aid, aSnap.data() as Account)
-    }
-    const now = new Date().toISOString()
-    for (const deal of deals) {
-      settle(tx, deal, false, accountMap)
-      tx.update(firestore.collection('transactions').doc(deal.id), { status: 'cancelled', updatedAt: now })
-      tx.delete(activeGuardKey(deal))
-      announce(tx, [deal.requesterId, deal.partnerId, deal.operatorId], 'transaction', `${deal.title} dibatalkan otomatis (melewati batas waktu 15 menit).`, deal.id)
-    }
-  })
+  })()
+  return activeSweep
 }
 
 export async function createDeal(actor: Actor, data: Fields) {
@@ -361,7 +400,7 @@ export async function createDeal(actor: Actor, data: Fields) {
       if (referrerId) {
         const refSnap = await tx.get(firestore.collection('accounts').doc(referrerId))
         const refAcc = refSnap.data() as Account | undefined
-        if (refAcc && !refAcc.suspended && (refAcc.role === 'user' || refAcc.role === 'booster')) eligibleReferrer = refAcc
+        if (canRefer(refAcc)) eligibleReferrer = refAcc
       }
 
       const price = listing.price
@@ -587,7 +626,12 @@ export async function uploadProof(actor: Actor, dealId: string, file: File, rawR
   })
 }
 
+const CATALOG_TTL_MS = 30_000
+let cachedCatalog: { data: { listings: unknown[]; promo: string }; expiresAt: number } | null = null
+export function invalidateCatalogCache() { cachedCatalog = null }
+
 export async function catalog() {
+  if (cachedCatalog && Date.now() < cachedCatalog.expiresAt) return cachedCatalog.data
   const getListings = async () => {
     try {
       const snap = await firestore.collection('listings').where('active', '==', true).orderBy('createdAt', 'desc').limit(150).get()
@@ -609,53 +653,65 @@ export async function catalog() {
       configuration(),
     ])
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      return cachedCatalog?.data || { listings: [], promo: cachedConfig?.data.promo || defaults.promo }
+    }
     if (!isFirestoreSetupError(error)) throw error
     console.warn('[JokiHub] Cloud Firestore belum aktif — menampilkan katalog contoh.')
     return { listings: [], promo: defaults.promo }
   }
-  const sellerIds = [...new Set(rawListings.map(l => l.sellerId))]
-  const sellers = new Map<string, Account>()
-  for (let i = 0; i < sellerIds.length; i += 30) {
-    const chunk = sellerIds.slice(i, i + 30)
-    const snap = await firestore.collection('accounts').where('id', 'in', chunk).get()
-    for (const doc of snap.docs) sellers.set(doc.id, doc.data() as Account)
-  }
-
-  const visible = rawListings.filter(l => {
-    const s = sellers.get(l.sellerId)
-    return s && s.role === 'booster' && !s.suspended && s.kyc === 'approved'
-  }).slice(0, 100)
-
-  const reviewStats = new Map<string, { sum: number; count: number }>()
-  for (const sId of [...new Set(visible.map(l => l.sellerId))]) {
-    const rSnap = await firestore.collection('reviews').where('sellerId', '==', sId).get()
-    if (!rSnap.empty) {
-      let sum = 0
-      for (const doc of rSnap.docs) sum += (doc.data().rating as number) || 0
-      reviewStats.set(sId, { sum, count: rSnap.size })
+  try {
+    const sellerIds = [...new Set(rawListings.map(l => l.sellerId))]
+    const sellers = new Map<string, Account>()
+    for (let i = 0; i < sellerIds.length; i += 30) {
+      const chunk = sellerIds.slice(i, i + 30)
+      const snap = await firestore.collection('accounts').where('id', 'in', chunk).get()
+      for (const doc of snap.docs) sellers.set(doc.id, doc.data() as Account)
     }
-  }
 
-  return {
-    listings: visible.map(row => {
-      const seller = sellers.get(row.sellerId)!
-      const stat = reviewStats.get(row.sellerId)
-      return {
-        id: row.id, game: row.game, category: row.category, title: row.title,
-        description: row.description, price: row.price, durationHours: row.durationHours,
-        seller: seller.name, slug: seller.slug,
-        online: isAccountOnline(seller),
-        lastSeenAt: seller.lastSeenAt || null,
-        rating: stat ? Number((stat.sum / stat.count).toFixed(1)) : undefined,
-        reviews: stat?.count,
+    const visible = rawListings.filter(l => {
+      const s = sellers.get(l.sellerId)
+      return s && s.role === 'booster' && !s.suspended && s.kyc === 'approved'
+    }).slice(0, 100)
+
+    const reviewStats = new Map<string, { sum: number; count: number }>()
+    for (const sId of [...new Set(visible.map(l => l.sellerId))]) {
+      const rSnap = await firestore.collection('reviews').where('sellerId', '==', sId).get()
+      if (!rSnap.empty) {
+        let sum = 0
+        for (const doc of rSnap.docs) sum += (doc.data().rating as number) || 0
+        reviewStats.set(sId, { sum, count: rSnap.size })
       }
-    }),
-    promo: config.promo,
+    }
+
+    const result = {
+      listings: visible.map(row => {
+        const seller = sellers.get(row.sellerId)!
+        const stat = reviewStats.get(row.sellerId)
+        return {
+          id: row.id, game: row.game, category: row.category, title: row.title,
+          description: row.description, price: row.price, durationHours: row.durationHours,
+          seller: seller.name, slug: seller.slug,
+          online: isAccountOnline(seller),
+          lastSeenAt: seller.lastSeenAt || null,
+          rating: stat ? Number((stat.sum / stat.count).toFixed(1)) : undefined,
+          reviews: stat?.count,
+        }
+      }),
+      promo: config.promo,
+    }
+    cachedCatalog = { data: result, expiresAt: Date.now() + CATALOG_TTL_MS }
+    return result
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      return cachedCatalog?.data || { listings: [], promo: config.promo }
+    }
+    throw error
   }
 }
 
 export async function saveListing(actor: Actor, data: Fields) {
-  return locked(async tx => {
+  await locked(async tx => {
     const current = await fresh(tx, actor)
     ensure(!staff(current) && current.role === 'booster', 'Hanya penjoki yang dapat memasang layanan.', 403)
     const game = text(data.game, 20, 1)
@@ -678,28 +734,43 @@ export async function saveListing(actor: Actor, data: Fields) {
     ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
     tx.update(ref, values)
   })
+  invalidateCatalogCache()
 }
 
+const REFERRAL_GRACE_MS = 10 * 60 * 1000
+
 export async function onboard(identity: { id: string; email: string; name?: string; provider?: string; admin: boolean }, referral: unknown): Promise<Actor> {
+  const code = typeof referral === 'string' && /^[a-f\d]{10}$/i.test(referral) ? referral.toLowerCase() : null
   const ref = firestore.collection('accounts').doc(identity.id)
   const snap = await ref.get()
   if (snap.exists) {
     const prev = snap.data() as Account
-    if (prev.email === identity.email) return { ...prev, admin: identity.admin }
+    const ageMs = Date.now() - new Date(prev.createdAt).getTime()
+    const canLateAttach = !!code && !prev.referredBy && !identity.admin && Number.isFinite(ageMs) && ageMs <= REFERRAL_GRACE_MS
+    if (prev.email === identity.email && !canLateAttach) return { ...prev, admin: identity.admin }
   }
   return locked(async tx => {
     const existingSnap = await tx.get(ref)
     if (existingSnap.exists) {
       const existing = existingSnap.data() as Account
-      if (existing.email !== identity.email) tx.update(ref, { email: identity.email })
-      return { ...existing, email: identity.email, admin: identity.admin }
+      const ageMs = Date.now() - new Date(existing.createdAt).getTime()
+      const patch: Partial<Account> = {}
+      if (existing.email !== identity.email) patch.email = identity.email
+      if (code && !existing.referredBy && !identity.admin && Number.isFinite(ageMs) && ageMs <= REFERRAL_GRACE_MS) {
+        const refSnap = await tx.get(firestore.collection('accounts').where('referralCode', '==', code).limit(1))
+        const refAcc = refSnap.docs[0]?.data() as Account | undefined
+        if (refAcc && refAcc.id !== existing.id && canRefer(refAcc)) {
+          patch.referredBy = refAcc.id
+        }
+      }
+      if (Object.keys(patch).length) tx.update(ref, patch)
+      return { ...existing, ...patch, admin: identity.admin }
     }
-    const code = typeof referral === 'string' && /^[a-f\d]{10}$/i.test(referral) ? referral.toLowerCase() : null
     let referredBy: string | null = null
     if (code && !identity.admin) {
       const refSnap = await tx.get(firestore.collection('accounts').where('referralCode', '==', code).limit(1))
       const refAcc = refSnap.docs[0]?.data() as Account | undefined
-      if (refAcc && !refAcc.suspended && (refAcc.role === 'user' || refAcc.role === 'booster')) referredBy = refAcc.id
+      if (canRefer(refAcc)) referredBy = refAcc.id
     }
     const slug = `pemain-${randomBytes(5).toString('hex')}`
     const created: Account = {

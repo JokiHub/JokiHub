@@ -4,9 +4,10 @@ export interface Config { path: string }
 export interface Context { deploy?: { context?: string } }
 import { adminAuth, bucket, firestore } from '../../db/index'
 import {
-  type Account, type Actor, Problem, announce, catalog, configuration, createDeal,
-  dealActions, dealExpiresAt, ensure, fresh, getDeal, id, integer, isAccountOnline, isFirestoreSetupError, isMissingIndexError, locked,
-  onboard, payerFor, saveListing, sendMessage, slugify, staff,
+  type Account, type Actor, Problem, announce, canRefer, catalog, configuration, createDeal,
+  dealActions, dealExpiresAt, ensure, fresh, getDeal, id, integer, invalidateCatalogCache,
+  invalidateConfigCache, isAccountOnline, isFirestoreQuotaError, isFirestoreSetupError,
+  isMissingIndexError, locked, onboard, payerFor, saveListing, sendMessage, slugify, staff,
   sweepExpiredPending, text, uidPattern, updateDeal, uploadProof, type Deal, type Listing,
 } from './market'
 import { identityPreview, reviewIdentity, uploadIdentity, verificationQueue, viewIdentity } from './verification'
@@ -112,6 +113,118 @@ async function getDealsForActor(actor: Actor): Promise<Deal[]> {
   return [...map.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 160)
 }
 
+const PRESENCE_WRITE_THROTTLE_MS = 60_000
+const lastPresenceWrite = new Map<string, number>()
+
+type TopReferrerItem = {
+  id: string
+  name: string
+  role: string
+  totalReferrals: number
+  successfulReferrals: number
+  commissionTotal: number
+}
+
+const TOP_REFERRERS_TTL_MS = 60_000
+let topReferrersCache: { data: TopReferrerItem[]; expiresAt: number } | null = null
+
+async function getTopReferrers(): Promise<TopReferrerItem[]> {
+  if (topReferrersCache && Date.now() < topReferrersCache.expiresAt) return topReferrersCache.data
+  try {
+    const [accountsSnap, commissionSnap] = await Promise.all([
+      firestore.collection('accounts').limit(500).get(),
+      firestore.collection('ledger').where('event', '==', 'commission').limit(1000).get(),
+    ])
+    const accountById = new Map<string, Account>()
+    const invitedCounts = new Map<string, { total: number; verified: number }>()
+    for (const doc of accountsSnap.docs) {
+      const acc = doc.data() as Account
+      accountById.set(acc.id, acc)
+    }
+    for (const acc of accountById.values()) {
+      if (!acc.referredBy || acc.referredBy === acc.id) continue
+      const counts = invitedCounts.get(acc.referredBy) || { total: 0, verified: 0 }
+      counts.total += 1
+      if (acc.kyc === 'approved') counts.verified += 1
+      invitedCounts.set(acc.referredBy, counts)
+    }
+    const commissionStats = new Map<string, { orders: number; total: number }>()
+    for (const doc of commissionSnap.docs) {
+      const row = doc.data() as { accountId?: string | null; available?: number }
+      if (!row.accountId) continue
+      const stat = commissionStats.get(row.accountId) || { orders: 0, total: 0 }
+      stat.orders += 1
+      stat.total += row.available || 0
+      commissionStats.set(row.accountId, stat)
+    }
+    const ranked: TopReferrerItem[] = []
+    for (const acc of accountById.values()) {
+      if (!canRefer(acc)) continue
+      const inv = invitedCounts.get(acc.id) || { total: 0, verified: 0 }
+      const comm = commissionStats.get(acc.id) || { orders: 0, total: 0 }
+      const successfulReferrals = Math.max(inv.verified, comm.orders)
+      if (inv.total === 0 && successfulReferrals === 0 && comm.total === 0) continue
+      ranked.push({
+        id: acc.id,
+        name: acc.name,
+        role: acc.role,
+        totalReferrals: inv.total,
+        successfulReferrals,
+        commissionTotal: comm.total,
+      })
+    }
+    ranked.sort((a, b) =>
+      b.successfulReferrals - a.successfulReferrals
+      || b.totalReferrals - a.totalReferrals
+      || b.commissionTotal - a.commissionTotal
+      || a.name.localeCompare(b.name),
+    )
+    const top = ranked.slice(0, 10)
+    topReferrersCache = { data: top, expiresAt: Date.now() + TOP_REFERRERS_TTL_MS }
+    return top
+  } catch (error) {
+    if (isFirestoreQuotaError(error) || isFirestoreSetupError(error)) {
+      return topReferrersCache?.data || []
+    }
+    throw error
+  }
+}
+
+const REFERRAL_LOOKUP_TTL_MS = 30_000
+const referralLookupCache = new Map<string, { data: { valid: boolean; code: string; name: string }; expiresAt: number }>()
+
+async function lookupReferralCode(rawCode: string | null) {
+  const trimmed = (rawCode || '').trim()
+  let extracted = trimmed
+  try {
+    if (trimmed.includes('://') || trimmed.includes('ref=')) {
+      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://jokihub.local/${trimmed.replace(/^\/+/, '')}`)
+      extracted = parsed.searchParams.get('ref') || ''
+    }
+  } catch {}
+  const code = /^[a-f\d]{10}$/i.test(extracted) ? extracted.toLowerCase() : ''
+  if (!code) return { valid: false, code: '', name: '' }
+  const cached = referralLookupCache.get(code)
+  if (cached && Date.now() < cached.expiresAt) return cached.data
+  try {
+    const snap = await firestore.collection('accounts').where('referralCode', '==', code).limit(1).get()
+    const acc = snap.docs[0]?.data() as Account | undefined
+    const result = canRefer(acc)
+      ? { valid: true, code, name: acc!.name }
+      : { valid: false, code: '', name: '' }
+    referralLookupCache.set(code, { data: result, expiresAt: Date.now() + REFERRAL_LOOKUP_TTL_MS })
+    return result
+  } catch (error) {
+    if (isFirestoreQuotaError(error) || isFirestoreSetupError(error)) {
+      return cached?.data || { valid: false, code: '', name: '' }
+    }
+    throw error
+  }
+}
+
+const actorCache = new Map<string, { actor: Actor; expiresAt: number }>()
+const dashboardCache = new Map<string, { data: unknown; expiresAt: number }>()
+
 async function dashboard(actor: Actor) {
   await sweepExpiredPending()
   const getTickets = async () => {
@@ -167,23 +280,54 @@ async function dashboard(actor: Actor) {
         .slice(0, 100)
     }
   }
-  const [info, deals, alerts, helpRows, ownListings, referrals, merchantAccounts, verificationRequests, accSnap] = await Promise.all([
-    configuration(),
-    getDealsForActor(actor),
-    getActivityForActor(actor),
-    getTickets(),
-    getOwnListings(),
-    getCommissionSum(),
-    getMerchants(),
-    verificationQueue(actor),
-    firestore.collection('accounts').doc(actor.id).get(),
-  ])
+  const getInvitedUsers = async () => {
+    const snap = await firestore.collection('accounts').where('referredBy', '==', actor.id).get()
+    const rows = snap.docs
+      .map(d => d.data() as Account)
+      .filter(acc => acc.id !== actor.id)
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    return {
+      count: rows.length,
+      items: rows.slice(0, 100).map(u => ({
+        id: u.id,
+        name: u.name,
+        role: u.role,
+        kyc: u.kyc,
+        createdAt: u.createdAt,
+      })),
+    }
+  }
+
+  let info, deals, alerts, helpRows, ownListings, referrals, merchantAccounts, verificationRequests, accSnap, invited, topReferrers
+  try {
+    ;[info, deals, alerts, helpRows, ownListings, referrals, merchantAccounts, verificationRequests, accSnap, invited, topReferrers] = await Promise.all([
+      configuration(),
+      getDealsForActor(actor),
+      getActivityForActor(actor),
+      getTickets(),
+      getOwnListings(),
+      getCommissionSum(),
+      getMerchants(),
+      verificationQueue(actor),
+      firestore.collection('accounts').doc(actor.id).get(),
+      getInvitedUsers(),
+      getTopReferrers(),
+    ])
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      const cached = dashboardCache.get(actor.id)
+      if (cached) return cached.data
+    }
+    throw error
+  }
 
   const currentAccount = (accSnap.data() as Account | undefined) || actor
-  const nowIso = new Date().toISOString()
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
   const lastSeenMs = currentAccount.lastSeenAt ? new Date(currentAccount.lastSeenAt).getTime() : 0
-  if (!lastSeenMs || Date.now() - lastSeenMs > 30_000) {
+  if (!lastSeenMs || nowMs - lastSeenMs > PRESENCE_WRITE_THROTTLE_MS) {
     currentAccount.lastSeenAt = nowIso
+    lastPresenceWrite.set(actor.id, nowMs)
     void firestore.collection('accounts').doc(actor.id).update({ lastSeenAt: nowIso }).catch(() => {})
   }
   const merchantList = merchantAccounts.map(m => ({
@@ -226,7 +370,7 @@ async function dashboard(actor: Actor) {
   }
 
   const lastAlertId = currentAccount.lastAlertId ?? 0
-  return {
+  const result = {
     actor: {
       id: actor.id, name: currentAccount.name, slug: currentAccount.slug, role: actor.admin ? 'admin' : currentAccount.role,
       bio: currentAccount.bio, available: currentAccount.available, held: currentAccount.held,
@@ -252,8 +396,14 @@ async function dashboard(actor: Actor) {
     unreadAlerts: alerts.filter(item => item.id > lastAlertId).length,
     help: helpRows,
     ownListings,
-    referrals, merchants: merchantList, people, financial,
+    referrals,
+    referralCount: invited.count,
+    invitedUsers: invited.items,
+    topReferrers,
+    merchants: merchantList, people, financial,
   }
+  dashboardCache.set(actor.id, { data: result, expiresAt: Date.now() + 120_000 })
+  return result
 }
 
 async function dealDetails(actor: Actor, dealId: string, page: string | null) {
@@ -396,15 +546,29 @@ async function profile(actor: Actor, data: Record<string, unknown>) {
     const roleLabels: Record<string, string> = { user: 'Pemain', booster: 'Penjoki', merchant: 'Merchant' }
     announce(tx, [actor.id], 'account', roleChanged ? `Peran akun diubah menjadi ${roleLabels[role] || role}.` : 'Profil akun diperbarui.')
   })
+  invalidateCatalogCache()
+  topReferrersCache = null
 }
 
 async function updatePresence(actor: Actor, data: Record<string, unknown>) {
   const status = text(data.status, 16, 1)
   ensure(['ping', 'offline', 'logout'].includes(status), 'Status kehadiran tidak valid.')
+  const now = Date.now()
+  if (status === 'ping') {
+    const last = lastPresenceWrite.get(actor.id) || 0
+    if (now - last < PRESENCE_WRITE_THROTTLE_MS) return
+  }
   const patch = status === 'ping'
-    ? { lastSeenAt: new Date().toISOString() }
+    ? { lastSeenAt: new Date(now).toISOString() }
     : { lastSeenAt: '' }
-  await firestore.collection('accounts').doc(actor.id).update(patch)
+  try {
+    await firestore.collection('accounts').doc(actor.id).update(patch)
+    if (status === 'ping') lastPresenceWrite.set(actor.id, now)
+    else lastPresenceWrite.delete(actor.id)
+  } catch (error) {
+    if (isFirestoreQuotaError(error) || isFirestoreSetupError(error)) return
+    throw error
+  }
 }
 
 async function markNotificationsRead(actor: Actor, data: Record<string, unknown>) {
@@ -463,6 +627,8 @@ async function storeSettings(actor: Actor, data: Record<string, unknown>) {
     tx.set(firestore.collection('settings').doc('market'), values)
     announce(tx, [actor.id], 'settings', 'Pengaturan marketplace diperbarui.')
   })
+  invalidateConfigCache()
+  invalidateCatalogCache()
 }
 
 async function ticketAction(actor: Actor, data: Record<string, unknown>, ticketId?: string) {
@@ -496,23 +662,24 @@ function events(request: Request, actor: Actor, url: URL) {
       const stop = () => { if (!closed) { closed = true; clearTimeout(timer); controller.close() } }
       request.signal.addEventListener('abort', stop, { once: true })
       const started = Date.now()
-      controller.enqueue(encoder.encode('retry: 5500\n\n'))
+      controller.enqueue(encoder.encode('retry: 20000\n\n'))
       async function tick() {
         if (closed) return
-        if (Date.now() - started > 24000) return stop()
+        if (Date.now() - started > 50000) return stop()
         try {
-          await sweepExpiredPending()
-          const accSnap = await firestore.collection('accounts').doc(actor.id).get()
-          const session = accSnap.data() as Account | undefined
-          if (!session || session.suspended || session.role !== actor.role) return stop()
           const rows = (await getActivityForActor(actor, cursor)).sort((a, b) => a.id - b.id)
           if (closed) return
           if (rows.length) {
             cursor = rows.at(-1)!.id
             controller.enqueue(encoder.encode(`id: ${cursor}\nevent: update\ndata: ${JSON.stringify(rows)}\n\n`))
           } else controller.enqueue(encoder.encode(': idle\n\n'))
-          timer = setTimeout(tick, 4000)
-        } catch { stop() }
+          timer = setTimeout(tick, 20000)
+        } catch (error) {
+          if (isFirestoreQuotaError(error) && !closed) {
+            try { controller.enqueue(encoder.encode('retry: 60000\n: quota\n\n')) } catch {}
+          }
+          stop()
+        }
       }
       void tick()
     },
@@ -680,6 +847,9 @@ export default async function handler(request: Request, context: Context) {
     }
 
     if (!param && route === 'catalog' && method === 'GET') return json(await catalog())
+    if (route === 'referral' && param === 'lookup' && !extension && method === 'GET') {
+      return json(await lookupReferralCode(url.searchParams.get('code')))
+    }
     if (route === 'joki' && param && !extension && method === 'GET') {
       const slug = slugify(param)
       const findSeller = async () => {
@@ -740,7 +910,23 @@ export default async function handler(request: Request, context: Context) {
     ensure(dashboardPaths.includes(route) && !extra, 'Halaman tidak ditemukan.', 404)
     const auth = await identity(request, url)
     ensure(auth, 'Masuk dengan akun terverifikasi untuk melanjutkan.', 401)
-    const actor = await onboard(auth, method === 'POST' && route === 'dashboard' ? (await fields(request)).referral : null)
+    let actor: Actor
+    try {
+      actor = await onboard(auth, method === 'POST' && route === 'dashboard' ? (await fields(request)).referral : null)
+      actorCache.set(auth.id, { actor, expiresAt: Date.now() + 300_000 })
+    } catch (error) {
+      if (isFirestoreQuotaError(error) && ['dashboard', 'events', 'presence'].includes(route)) {
+        const cachedActor = actorCache.get(auth.id)
+        if (cachedActor && Date.now() < cachedActor.expiresAt) {
+          actor = cachedActor.actor
+        } else {
+          if (route === 'presence') return json({ ok: true })
+          throw error
+        }
+      } else {
+        throw error
+      }
+    }
     ensure(!actor.suspended, 'Akun Anda ditangguhkan. Hubungi pengelola marketplace.', 403)
 
     if (route === 'verification') {
@@ -804,6 +990,9 @@ export default async function handler(request: Request, context: Context) {
     if (error instanceof SyntaxError) return json({ error: 'Format data tidak valid.' }, 400)
     if (isFirestoreSetupError(error)) {
       return json({ error: 'Database Firestore belum diaktifkan pada proyek Firebase.' }, 503)
+    }
+    if (isFirestoreQuotaError(error)) {
+      return json({ error: 'Kuota harian database Firestore sedang penuh. Silakan coba beberapa saat lagi.' }, 503)
     }
     const msg = error instanceof Error ? error.message : 'UNEXPECTED'
     console.error(`JokiHub API error [${route}]: ${msg}`)
