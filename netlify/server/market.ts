@@ -95,11 +95,13 @@ export interface MarketSettings {
   bank: string
   promo: string
   customAuthDomain?: string
+  androidPackageName?: string
+  androidSha256?: string
 }
 
 type Fields = Record<string, unknown>
 export const PENDING_EXPIRY_MS = 15 * 60 * 1000
-export const defaults: MarketSettings = { id: 1, feeBps: 1000, referralBps: 500, cashEnabled: false, merchantMinDeposit: 10000, roleSwitchDays: 1, bank: '', promo: 'Ajak teman, dapatkan komisi referral hingga 5%.', customAuthDomain: '' }
+export const defaults: MarketSettings = { id: 1, feeBps: 1000, referralBps: 500, cashEnabled: false, merchantMinDeposit: 10000, roleSwitchDays: 1, bank: '', promo: 'Ajak teman, dapatkan komisi referral hingga 5%.', customAuthDomain: '', androidPackageName: 'id.jokihub.app', androidSha256: '' }
 export const dealNames = { order: 'Pesanan joki', deposit: 'Deposit', withdrawal: 'Penarikan', merchant_deposit: 'Deposit merchant', merchant_withdrawal: 'Penarikan merchant' }
 
 export class Problem extends Error {

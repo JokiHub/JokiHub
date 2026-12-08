@@ -1,4 +1,7 @@
 {
   "framework": "vite",
-  "rewrites": [{ "source": "/((?!api/|assets/|img/).*)", "destination": "/index.html" }]
+  "rewrites": [
+    { "source": "/.well-known/assetlinks.json", "destination": "/api/assetlinks" },
+    { "source": "/((?!api/|assets/|img/|\\.well-known/|manifest\\.webmanifest|sw\\.js|workbox-.*|pwa-.*|apple-touch-icon\\.png).*)", "destination": "/index.html" }
+  ]
 }

@@ -1,5 +1,6 @@
 import { emailLogin, emailSignup, firebaseLogout, getCachedToken, googleLogin, initAuth, isTikTokEnabled, resetPassword, tiktokLogin } from './firebase'
 import { categories, games, samples } from './games'
+import { initPWA, installNavButton, promptInstallApp, subscribePWA } from './pwa'
 import { api, bindForms, boxEmpty, button, date, esc, field, formatDuration, googleSvg, icon, input, modal, picture, presenceBadge, rupiah, submit, textarea, tiktokSvg, toast } from './ui'
 import './styles.css'
 
@@ -147,15 +148,23 @@ async function syncAlerts() {
 
 const sidebarLink = (label, glyph, action, active = false) => `<button class="nav-item ${active ? 'selected' : ''}" data-action="${action}" ${active ? 'aria-current="page"' : ''}>${icon(glyph)}<span>${label}</span>${active ? icon('chevron-right') : ''}</button>`
 
+const bottomTab = (label, glyph, action, active = false) => `<button class="mobile-tab ${active ? 'active' : ''}" data-action="${action}" ${active ? 'aria-current="page"' : ''}>${icon(glyph)}<span>${label}</span></button>`
+
 function shell() {
   const path = location.pathname
   const count = model.unreadAlerts > 0 ? `<span class="bell-count">${model.unreadAlerts > 99 ? '99+' : model.unreadAlerts}</span>` : ''
+  const isHome = path === '/' || path.startsWith('/joki/')
+  const isOrders = path.includes('/pesanan')
+  const isWallet = path.includes('/dompet')
+  const isRef = path.includes('/referral')
+  const isAccount = path.startsWith('/dashboard') && !isOrders && !isWallet && !isRef
   root.innerHTML = `<header class="topbar"><div class="brand-wrap"><button class="icon-btn mobile-toggle" data-action="mobile" aria-label="Buka menu">${icon('menu')}</button><a class="brand" href="/" data-link><img src="/forge.svg" alt="" width="36" height="36"><span>JOKI<span>HUB</span><i>.</i></span></a></div>
     <div class="top-content"><label class="global-search">${icon('search')}<input id="global-search" value="${esc(model.search)}" placeholder="Cari game atau jasa joki..." aria-label="Cari game atau jasa joki"><kbd>/</kbd></label>
-    <div class="top-actions"><span class="region"><span></span> ID</span><button class="icon-btn bell ${model.unreadAlerts > 0 ? 'unread' : ''}" data-action="notifications" aria-label="Notifikasi">${icon('bell')}${count}</button><span class="top-divider"></span>${model.user ? `<button class="btn secondary account-btn" data-action="dashboard">${icon('user')} ${esc(model.actor?.name || model.user.name || 'Akun Saya')}</button>` : `${button('Masuk', 'login', 'text-btn')}${button('Daftar', 'signup', 'primary compact', 'arrow-up-right')}`}</div></div></header>
-    <aside class="sidebar ${model.mobile ? 'sidebar-open' : ''}"><div class="nav-groups"><div class="nav-group"><div class="nav-caption">MARKETPLACE</div>${sidebarLink('Jelajahi', 'grid', 'home', path === '/')}${sidebarLink('Pesanan Saya', 'package', 'orders', path.includes('/pesanan'))}${sidebarLink('Dompet', 'wallet', 'wallet', path.includes('/dompet'))}${sidebarLink('Referral', 'gift', 'referral', path.includes('/referral'))}</div>
-    <div class="nav-group"><div class="nav-caption">DUKUNGAN</div>${sidebarLink('Pusat Bantuan', 'circle-help', 'support', path.includes('/bantuan'))}${sidebarLink('Cara Kerja', 'message', 'how')}${model.user ? sidebarLink('Keluar', 'logout', 'logout') : ''}</div></div>
-    <div class="sidebar-lower"><div class="join-card"><div class="join-icon">${icon('zap')}</div><strong>Skill jadi cuan.</strong><p>Ubah kemampuan gaming kamu jadi penghasilan.</p><button data-action="join">Jadi Penjoki ${icon('arrow-up-right')}</button></div><div class="sidebar-foot"><i></i> JOKIHUB NETWORK <span>v.01</span></div></div></aside><main id="content" tabindex="-1"></main>`
+    <div class="top-actions"><span class="region"><span></span> ID</span>${installNavButton('topbar')}<button class="icon-btn bell ${model.unreadAlerts > 0 ? 'unread' : ''}" data-action="notifications" aria-label="Notifikasi">${icon('bell')}${count}</button><span class="top-divider"></span>${model.user ? `<button class="btn secondary account-btn" data-action="dashboard">${icon('user')} ${esc(model.actor?.name || model.user.name || 'Akun Saya')}</button>` : `${button('Masuk', 'login', 'text-btn')}${button('Daftar', 'signup', 'primary compact', 'arrow-up-right')}`}</div></div></header>
+    <aside class="sidebar ${model.mobile ? 'sidebar-open' : ''}"><div class="nav-groups"><div class="nav-group"><div class="nav-caption">MARKETPLACE</div>${sidebarLink('Jelajahi', 'grid', 'home', path === '/')}${sidebarLink('Pesanan Saya', 'package', 'orders', isOrders)}${sidebarLink('Dompet', 'wallet', 'wallet', isWallet)}${sidebarLink('Referral', 'gift', 'referral', isRef)}</div>
+    <div class="nav-group"><div class="nav-caption">DUKUNGAN</div>${sidebarLink('Pusat Bantuan', 'circle-help', 'support', path.includes('/bantuan'))}${sidebarLink('Cara Kerja', 'message', 'how')}${installNavButton('sidebar')}${model.user ? sidebarLink('Keluar', 'logout', 'logout') : ''}</div></div>
+    <div class="sidebar-lower"><div class="join-card"><div class="join-icon">${icon('zap')}</div><strong>Skill jadi cuan.</strong><p>Ubah kemampuan gaming kamu jadi penghasilan.</p><button data-action="join">Jadi Penjoki ${icon('arrow-up-right')}</button></div><div class="sidebar-foot"><i></i> JOKIHUB NETWORK <span>v.01</span></div></div></aside><main id="content" tabindex="-1"></main>
+    <nav class="mobile-bottom-nav" aria-label="Navigasi Mobile">${bottomTab('Jelajahi', 'grid', 'home', isHome)}${bottomTab('Pesanan', 'package', 'orders', isOrders)}${bottomTab('Dompet', 'wallet', 'wallet', isWallet)}${bottomTab('Referral', 'gift', 'referral', isRef)}${bottomTab('Akun', 'user', 'dashboard', isAccount)}</nav>`
 }
 
 function serviceCard(service) {
@@ -448,6 +457,7 @@ document.addEventListener('click', event => {
     }
   }
   else if (action === 'logout') { stopHeartbeat(); void api('presence', { status: 'logout' }).catch(() => {}).finally(() => firebaseLogout().catch(() => {})).finally(() => { model.user = null; model.actor = null; model.actorId = null; model.alerts = []; model.unreadAlerts = 0; stopGlobalStream(); dashboardModule?.pause(true); navigate('/') }) }
+  else if (action === 'install-app') void promptInstallApp()
   else if (action === 'how') how()
   else if (action === 'notifications') openNotifications()
   else if (action === 'mark-read') {
@@ -497,6 +507,13 @@ document.addEventListener('keydown', event => {
 })
 window.addEventListener('popstate', () => { dialog.close(); void drawRoute() })
 
+initPWA()
+subscribePWA(state => {
+  for (const btn of document.querySelectorAll('.install-top-btn, .install-nav-btn')) {
+    btn.hidden = state.installed
+    btn.classList.toggle('ready', state.installable)
+  }
+})
 void drawRoute()
 void api('catalog').then(result => { if (result.listings.length) model.listings = result.listings; model.promo = result.promo; const label = document.querySelector('#promo-copy'); if (label) label.textContent = model.promo; renderListings() }).catch(() => {})
 void (async () => {

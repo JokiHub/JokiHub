@@ -385,7 +385,7 @@ async function dashboard(actor: Actor) {
       roleUpdatedAt: currentAccount.roleUpdatedAt || null,
     },
     verification: { hasDocument: !!currentAccount.kycDocument, reason: currentAccount.kycRejection || null, requests: verificationRequests },
-    info: { feeBps: info.feeBps, referralBps: info.referralBps, cashEnabled: info.cashEnabled, merchantMinDeposit: info.merchantMinDeposit || 10000, roleSwitchDays: info.roleSwitchDays ?? 1, bank: actor.admin ? info.bank : undefined, promo: info.promo, customAuthDomain: info.customAuthDomain || '' },
+    info: { feeBps: info.feeBps, referralBps: info.referralBps, cashEnabled: info.cashEnabled, merchantMinDeposit: info.merchantMinDeposit || 10000, roleSwitchDays: info.roleSwitchDays ?? 1, bank: actor.admin ? info.bank : undefined, promo: info.promo, customAuthDomain: info.customAuthDomain || '', androidPackageName: actor.admin ? (info.androidPackageName || 'id.jokihub.app') : undefined, androidSha256: actor.admin ? (info.androidSha256 || '') : undefined },
     deals: deals.map(deal => ({
       id: deal.id, title: deal.title, kind: deal.kind, status: deal.status, amount: deal.amount, fee: deal.fee,
       updated: deal.updatedAt, expiresAt: dealExpiresAt(deal), durationHours: deal.durationHours || null, workDeadline: deal.workDeadline || null,
@@ -623,7 +623,15 @@ async function storeSettings(actor: Actor, data: Record<string, unknown>) {
     ensure(!cashEnabled || (bank.length >= 8 && data.operationalReady === true), 'Aktivasi memerlukan rekening platform dan konfirmasi kesiapan verifikasi manual serta rekonsiliasi.')
     const rawDomain = text(data.customAuthDomain, 120).replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase()
     if (rawDomain) ensure(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(rawDomain), 'Format domain kustom tidak valid (contoh: domainanda.com).')
-    const values = { id: 1, feeBps, referralBps, bank, cashEnabled, merchantMinDeposit, roleSwitchDays, promo: text(data.promo, 180), customAuthDomain: rawDomain }
+    const androidPackageName = text(data.androidPackageName ?? 'id.jokihub.app', 120).trim()
+    if (androidPackageName) ensure(/^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/i.test(androidPackageName), 'Format Package ID Android tidak valid (contoh: id.jokihub.app).')
+    const rawSha = text(data.androidSha256 ?? '', 600)
+      .split(/[\s,;]+/)
+      .map(s => s.trim().toUpperCase())
+      .filter(Boolean)
+    for (const fp of rawSha) ensure(/^([A-F0-9]{2}:){31}[A-F0-9]{2}$/.test(fp), 'Format SHA-256 fingerprint Android tidak valid (contoh: AA:BB:CC:...).')
+    const androidSha256 = rawSha.join('\n')
+    const values = { id: 1, feeBps, referralBps, bank, cashEnabled, merchantMinDeposit, roleSwitchDays, promo: text(data.promo, 180), customAuthDomain: rawDomain, androidPackageName, androidSha256 }
     tx.set(firestore.collection('settings').doc('market'), values)
     announce(tx, [actor.id], 'settings', 'Pengaturan marketplace diperbarui.')
   })
@@ -846,6 +854,18 @@ export default async function handler(request: Request, context: Context) {
       throw new Problem('Halaman tidak ditemukan.', 404)
     }
 
+    if (!param && route === 'assetlinks' && method === 'GET') {
+      const marketConfig = await configuration().catch(() => null)
+      const pkg = (marketConfig?.androidPackageName || process.env.ANDROID_PACKAGE_NAME || 'id.jokihub.app').trim()
+      const fps = (marketConfig?.androidSha256 || process.env.ANDROID_SHA256_FINGERPRINTS || '')
+        .split(/[\s,;]+/)
+        .map(s => s.trim().toUpperCase())
+        .filter(s => /^([A-F0-9]{2}:){31}[A-F0-9]{2}$/.test(s))
+      const payload = pkg && fps.length
+        ? [{ relation: ['delegate_permission/common.handle_all_urls'], target: { namespace: 'android_app', package_name: pkg, sha256_cert_fingerprints: fps } }]
+        : []
+      return Response.json(payload, { status: 200, headers: { 'Cache-Control': 'public, max-age=300', 'X-Content-Type-Options': 'nosniff' } })
+    }
     if (!param && route === 'catalog' && method === 'GET') return json(await catalog())
     if (route === 'referral' && param === 'lookup' && !extension && method === 'GET') {
       return json(await lookupReferralCode(url.searchParams.get('code')))
