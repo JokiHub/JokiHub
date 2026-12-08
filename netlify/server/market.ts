@@ -39,6 +39,9 @@ export interface Account {
   merchantMinDeposit?: number
   merchantMinWithdrawal?: number
   provider?: string
+  signupBonusPaid?: boolean
+  signupBonusAmount?: number
+  signupBonusPaidAt?: string | null
   createdAt: string
 }
 
@@ -84,6 +87,8 @@ export interface Listing {
   price: number
   durationHours: number
   active: boolean
+  promotedAt?: string | null
+  promotedUntil?: string | null
   createdAt: string
 }
 
@@ -100,6 +105,13 @@ export interface MarketSettings {
   adminWhatsapp?: string
   adminTelegram?: string
   adminEmail?: string
+  signupBonusEnabled: boolean
+  signupBonusAmount: number
+  signupBonusStartDate: string
+  signupBonusEndDate: string
+  adPromoEnabled: boolean
+  adPromoPrice: number
+  adPromoDurationHours: number
   promo: string
   customAuthDomain?: string
   androidPackageName?: string
@@ -112,7 +124,13 @@ export const MAX_BUYER_ACTIVE_ORDERS = 3
 export const MAX_BOOSTER_ACTIVE_ORDERS = 5
 export const ACTIVE_ORDER_STATUSES: ReadonlyArray<Deal['status']> = ['pending', 'active', 'confirmation', 'disputed']
 export const ACCEPTED_ORDER_STATUSES: ReadonlyArray<Deal['status']> = ['active', 'confirmation', 'disputed']
-export const defaults: MarketSettings = { id: 1, feeBps: 1000, referralBps: 500, cashEnabled: false, merchantMinDeposit: 10000, roleSwitchDays: 1, bank: '', adminAccountId: '', adminPhone: '', adminWhatsapp: '', adminTelegram: '', adminEmail: '', promo: 'Ajak teman, dapatkan komisi referral hingga 5%.', customAuthDomain: '', androidPackageName: 'id.jokihub.app', androidSha256: '' }
+export const defaults: MarketSettings = {
+  id: 1, feeBps: 1000, referralBps: 500, cashEnabled: false, merchantMinDeposit: 10000, roleSwitchDays: 1, bank: '',
+  adminAccountId: '', adminPhone: '', adminWhatsapp: '', adminTelegram: '', adminEmail: '',
+  signupBonusEnabled: false, signupBonusAmount: 0, signupBonusStartDate: '', signupBonusEndDate: '',
+  adPromoEnabled: false, adPromoPrice: 10000, adPromoDurationHours: 24,
+  promo: 'Ajak teman, dapatkan komisi referral hingga 5%.', customAuthDomain: '', androidPackageName: 'id.jokihub.app', androidSha256: '',
+}
 export const dealNames = { order: 'Pesanan joki', deposit: 'Deposit', withdrawal: 'Penarikan', merchant_deposit: 'Deposit merchant', merchant_withdrawal: 'Penarikan merchant' }
 
 export class Problem extends Error {
@@ -187,6 +205,38 @@ export function isAccountInactiveTooLong(acc?: Pick<Account, 'lastActiveAt' | 'l
   if (!ref) return false
   const ts = new Date(ref).getTime()
   return Number.isFinite(ts) && now - ts > INACTIVE_AD_HIDE_MS
+}
+export function isListingPromoted(listing?: Pick<Listing, 'promotedUntil'> | null, nowMs = Date.now()) {
+  if (!listing?.promotedUntil) return false
+  const untilMs = new Date(listing.promotedUntil).getTime()
+  return Number.isFinite(untilMs) && untilMs > nowMs
+}
+export function getSignupBonusState(config: Pick<MarketSettings, 'signupBonusEnabled' | 'signupBonusAmount' | 'signupBonusStartDate' | 'signupBonusEndDate'>, nowMs = Date.now()) {
+  const enabled = config.signupBonusEnabled === true
+  const amount = Math.max(0, Number(config.signupBonusAmount || 0))
+  const startDate = (config.signupBonusStartDate || '').trim()
+  const endDate = (config.signupBonusEndDate || '').trim()
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/
+  const validDates = dateRe.test(startDate) && dateRe.test(endDate) && startDate <= endDate
+  const startMs = validDates ? new Date(`${startDate}T00:00:00.000+07:00`).getTime() : NaN
+  const endMs = validDates ? new Date(`${endDate}T23:59:59.999+07:00`).getTime() : NaN
+  const validRange = Number.isFinite(startMs) && Number.isFinite(endMs)
+  let status: 'disabled' | 'scheduled' | 'active' | 'expired' = 'disabled'
+  if (enabled && amount > 0 && validRange) {
+    if (nowMs < startMs) status = 'scheduled'
+    else if (nowMs > endMs) status = 'expired'
+    else status = 'active'
+  }
+  return {
+    enabled,
+    active: status === 'active',
+    status,
+    amount,
+    startDate,
+    endDate,
+    startMs: validRange ? startMs : 0,
+    endMs: validRange ? endMs : 0,
+  }
 }
 export function autoHideInactiveBoosterListings(listings: Listing[]) {
   if (!listings.length) return
@@ -797,27 +847,43 @@ export async function catalog() {
       computeSellerOrderStats(visibleSellerIds),
     ])
 
+    const nowMs = Date.now()
+    const mappedListings = visible.map(row => {
+      const seller = sellers.get(row.sellerId)!
+      const stat = reviewStats.get(row.sellerId)
+      const oStat = orderStats.get(row.sellerId)
+      const promoted = isListingPromoted(row, nowMs)
+      return {
+        id: row.id, game: row.game, category: row.category, title: row.title,
+        description: row.description, price: row.price, durationHours: row.durationHours,
+        seller: seller.name, slug: seller.slug,
+        online: isAccountOnline(seller),
+        lastSeenAt: seller.lastSeenAt || null,
+        rating: stat ? Number((stat.sum / stat.count).toFixed(1)) : undefined,
+        reviews: stat?.count,
+        completedOrders: oStat?.completedOrders ?? 0,
+        winRate: oStat?.winRate ?? null,
+        activeOrders: oStat?.activeOrders ?? 0,
+        maxActiveOrders: oStat?.maxActiveOrders ?? MAX_BOOSTER_ACTIVE_ORDERS,
+        slotFull: oStat?.slotFull ?? false,
+        promoted,
+        promotedUntil: promoted ? (row.promotedUntil || null) : null,
+        _promotedAt: row.promotedAt || '',
+        _createdAt: row.createdAt || '',
+      }
+    }).sort((a, b) => {
+      if (b.promoted !== a.promoted) return Number(b.promoted) - Number(a.promoted)
+      if (a.promoted && b.promoted) return b._promotedAt.localeCompare(a._promotedAt)
+      return b._createdAt.localeCompare(a._createdAt)
+    }).map(({ _promotedAt, _createdAt, ...clean }) => clean)
+
+    const bonusInfo = getSignupBonusState(config, nowMs)
     const result = {
-      listings: visible.map(row => {
-        const seller = sellers.get(row.sellerId)!
-        const stat = reviewStats.get(row.sellerId)
-        const oStat = orderStats.get(row.sellerId)
-        return {
-          id: row.id, game: row.game, category: row.category, title: row.title,
-          description: row.description, price: row.price, durationHours: row.durationHours,
-          seller: seller.name, slug: seller.slug,
-          online: isAccountOnline(seller),
-          lastSeenAt: seller.lastSeenAt || null,
-          rating: stat ? Number((stat.sum / stat.count).toFixed(1)) : undefined,
-          reviews: stat?.count,
-          completedOrders: oStat?.completedOrders ?? 0,
-          winRate: oStat?.winRate ?? null,
-          activeOrders: oStat?.activeOrders ?? 0,
-          maxActiveOrders: oStat?.maxActiveOrders ?? MAX_BOOSTER_ACTIVE_ORDERS,
-          slotFull: oStat?.slotFull ?? false,
-        }
-      }),
+      listings: mappedListings,
       promo: config.promo,
+      signupBonus: bonusInfo.active
+        ? { active: true, amount: bonusInfo.amount, startDate: bonusInfo.startDate, endDate: bonusInfo.endDate }
+        : { active: false, amount: 0, startDate: '', endDate: '' },
     }
     cachedCatalog = { data: result, expiresAt: Date.now() + CATALOG_TTL_MS }
     return result
@@ -882,6 +948,52 @@ export async function deleteListing(actor: Actor, listingId: string) {
     ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
     tx.delete(ref)
     tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: new Date().toISOString() })
+  })
+  invalidateCatalogCache()
+}
+
+export async function promoteListing(actor: Actor, listingId: string, rawKey?: unknown) {
+  const requestKey = typeof rawKey === 'string' && uidPattern.test(rawKey) ? rawKey : null
+  await locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(!staff(current) && current.role === 'booster', 'Hanya penjoki yang dapat mempromosikan iklan.', 403)
+    ensure(current.kyc === 'approved', 'Verifikasi identitas disetujui terlebih dahulu sebelum mempromosikan iklan.', 403)
+
+    if (requestKey) {
+      const keyRef = firestore.collection('requestKeys').doc(`${actor.id}_promo_${requestKey}`)
+      const keySnap = await tx.get(keyRef)
+      if (keySnap.exists) return
+      tx.set(keyRef, { listingId, createdAt: new Date().toISOString() })
+    }
+
+    const config = await configuration(tx)
+    ensure(config.adPromoEnabled && config.adPromoPrice > 0 && config.adPromoDurationHours >= 1, 'Fitur promosi iklan sedang tidak aktif atau belum diatur admin.', 409)
+
+    const listingRef = firestore.collection('listings').doc(id(listingId))
+    const listingSnap = await tx.get(listingRef)
+    const existing = listingSnap.data() as Listing | undefined
+    ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
+    ensure(existing.active, 'Tampilkan iklan layanan terlebih dahulu sebelum mempromosikan.', 409)
+
+    const price = config.adPromoPrice
+    const nextAvail = current.available - price
+    ensure(nextAvail >= 0 && nextAvail <= 9007199254740991, 'Saldo tersedia tidak mencukupi untuk mempromosikan iklan. Silakan deposit terlebih dahulu.', 409)
+
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    const prevUntilMs = existing.promotedUntil ? new Date(existing.promotedUntil).getTime() : 0
+    const baseMs = Number.isFinite(prevUntilMs) && prevUntilMs > nowMs ? prevUntilMs : nowMs
+    const nextUntilIso = new Date(baseMs + config.adPromoDurationHours * 3600 * 1000).toISOString()
+
+    tx.update(firestore.collection('accounts').doc(current.id), { available: nextAvail, lastActiveAt: nowIso })
+    tx.update(listingRef, { promotedAt: nowIso, promotedUntil: nextUntilIso })
+
+    const debitRef = firestore.collection('ledger').doc(randomUUID())
+    tx.set(debitRef, { id: debitRef.id, transactionId: null, accountId: current.id, event: 'listing_promotion', available: -price, held: 0, created: nowIso })
+    const feeRef = firestore.collection('ledger').doc(randomUUID())
+    tx.set(feeRef, { id: feeRef.id, transactionId: null, accountId: null, event: 'promotion_fee', available: price, held: 0, created: nowIso })
+
+    announce(tx, [current.id], 'account', `Iklan "${existing.title}" dipromosikan di urutan teratas.`, undefined)
   })
   invalidateCatalogCache()
 }

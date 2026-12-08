@@ -7,7 +7,7 @@ import './styles.css'
 const root = document.querySelector('#app')
 const dialog = document.querySelector('#modal')
 const navRole = { admin: 'Admin', assistant: 'Asisten', merchant: 'Merchant', booster: 'Penjoki', user: 'Pemain' }
-const model = { listings: samples, game: 'all', category: 'all', onlyAvailable: true, search: '', sort: 'new', user: null, actor: null, actorId: null, promo: '', showAll: false, mobile: false, ready: false, alerts: [], unreadAlerts: 0 }
+const model = { listings: samples, game: 'all', category: 'all', onlyAvailable: true, search: '', sort: 'new', user: null, actor: null, actorId: null, promo: '', signupBonus: null, showAll: false, mobile: false, ready: false, alerts: [], unreadAlerts: 0 }
 function extractReferralCode(raw) {
   const trimmed = String(raw || '').trim()
   if (!trimmed) return ''
@@ -167,6 +167,8 @@ function shell() {
     <nav class="mobile-bottom-nav" aria-label="Navigasi Mobile">${bottomTab('Jelajahi', 'grid', 'home', isHome)}${bottomTab('Pesanan', 'package', 'orders', isOrders)}${bottomTab('Dompet', 'wallet', 'wallet', isWallet)}${bottomTab('Referral', 'gift', 'referral', isRef)}${bottomTab('Akun', 'user', 'dashboard', isAccount)}</nav>`
 }
 
+const isServicePromoted = service => !!service?.promoted && (!service.promotedUntil || new Date(service.promotedUntil).getTime() > Date.now())
+
 function serviceCard(service) {
   const game = games.find(item => item.id === service.game) || games[0]
   const completed = Number(service.completedOrders || 0)
@@ -174,7 +176,8 @@ function serviceCard(service) {
   const activeCount = Number(service.activeOrders || 0)
   const maxActive = Number(service.maxActiveOrders || 5)
   const full = !!service.slotFull || activeCount >= maxActive
-  return `<article class="service-card ${full ? 'service-full' : ''}" style="--game-color:${game.color}"><button class="service-art" data-action="service:${esc(service.id)}" aria-label="Lihat ${esc(service.title)}">${picture(game.image, 576, 'loading="lazy"')}<span class="service-pill">${esc(service.category)}</span>${full ? `<span class="slot-full-label">SLOT PENUH (${esc(maxActive)}/${esc(maxActive)})</span>` : ''}${service.sample ? '<span class="sample-label">CONTOH</span>' : ''}</button><div class="service-info"><div class="service-meta-row"><span class="service-game">${esc(game.name)}</span><span class="service-duration">${icon('clock')} ${esc(formatDuration(service.durationHours || 24))}</span></div><button class="service-title" data-action="service:${esc(service.id)}">${esc(service.title)}</button><div class="seller-line"><span class="mini-avatar">${icon(game.emblem)}</span>${service.slug ? `<a href="/joki/${esc(service.slug)}" data-link>${esc(service.seller)}</a>` : `<span>${esc(service.seller)}</span>`}${!service.sample ? '<span class="verified-mark" title="Identitas terverifikasi">' + icon('shield') + '</span>' : ''}${service.rating ? `<span class="rating">${icon('star')}${esc(service.rating)} (${esc(service.reviews)})</span>` : ''}${!service.sample ? presenceBadge(!!service.online) : ''}</div><div class="service-stats"><span>${icon('check')} <strong>${esc(completed)}</strong> selesai</span><span>${icon('trophy')} WR <strong>${wrText}</strong></span><span class="${full ? 'slot-stat-full' : ''}">${icon('users')} <strong>${esc(activeCount)}/${esc(maxActive)}</strong> aktif</span></div><div class="service-price"><div><span>Mulai dari</span><strong>${rupiah(service.price)}</strong></div><button class="icon-btn" data-action="service:${esc(service.id)}" aria-label="Lihat layanan">${icon('arrow-up-right')}</button></div></div></article>`
+  const promoted = isServicePromoted(service)
+  return `<article class="service-card ${promoted ? 'service-promoted' : ''} ${full ? 'service-full' : ''}" style="--game-color:${game.color}"><button class="service-art" data-action="service:${esc(service.id)}" aria-label="Lihat ${esc(service.title)}">${picture(game.image, 576, 'loading="lazy"')}<span class="service-pill">${esc(service.category)}</span>${promoted ? `<span class="promo-badge">${icon('sparkles')} UNGGULAN</span>` : ''}${full ? `<span class="slot-full-label">SLOT PENUH (${esc(maxActive)}/${esc(maxActive)})</span>` : ''}${service.sample ? '<span class="sample-label">CONTOH</span>' : ''}</button><div class="service-info"><div class="service-meta-row"><span class="service-game">${esc(game.name)}</span><span class="service-duration">${icon('clock')} ${esc(formatDuration(service.durationHours || 24))}</span></div><button class="service-title" data-action="service:${esc(service.id)}">${esc(service.title)}</button><div class="seller-line"><span class="mini-avatar">${icon(game.emblem)}</span>${service.slug ? `<a href="/joki/${esc(service.slug)}" data-link>${esc(service.seller)}</a>` : `<span>${esc(service.seller)}</span>`}${!service.sample ? '<span class="verified-mark" title="Identitas terverifikasi">' + icon('shield') + '</span>' : ''}${service.rating ? `<span class="rating">${icon('star')}${esc(service.rating)} (${esc(service.reviews)})</span>` : ''}${!service.sample ? presenceBadge(!!service.online) : ''}</div><div class="service-stats"><span>${icon('check')} <strong>${esc(completed)}</strong> selesai</span><span>${icon('trophy')} WR <strong>${wrText}</strong></span><span class="${full ? 'slot-stat-full' : ''}">${icon('users')} <strong>${esc(activeCount)}/${esc(maxActive)}</strong> aktif</span></div><div class="service-price"><div><span>Mulai dari</span><strong>${rupiah(service.price)}</strong></div><button class="icon-btn" data-action="service:${esc(service.id)}" aria-label="Lihat layanan">${icon('arrow-up-right')}</button></div></div></article>`
 }
 
 function gameCard(game, index) {
@@ -191,9 +194,14 @@ function listingRows() {
       && (!model.onlyAvailable || service.sample || !full)
       && (!query || [service.title, service.seller, service.category, game?.name, game?.short].some(value => value?.toLowerCase().includes(query)))
   })
-  if (model.sort === 'low') filtered.sort((left, right) => left.price - right.price)
-  if (model.sort === 'high') filtered.sort((left, right) => right.price - left.price)
-  if (model.sort === 'rating') filtered.sort((left, right) => (right.rating || 0) - (left.rating || 0))
+  filtered.sort((left, right) => {
+    const promoDiff = Number(isServicePromoted(right)) - Number(isServicePromoted(left))
+    if (promoDiff) return promoDiff
+    if (model.sort === 'low') return left.price - right.price
+    if (model.sort === 'high') return right.price - left.price
+    if (model.sort === 'rating') return (right.rating || 0) - (left.rating || 0)
+    return 0
+  })
   return filtered
 }
 
@@ -220,6 +228,26 @@ function renderListings() {
   document.querySelector('#all-listings').hidden = rows.length <= 8
 }
 
+function formatPromoDate(isoDate) {
+  if (!isoDate) return ''
+  const parsed = new Date(`${isoDate}T00:00:00+07:00`)
+  return Number.isFinite(parsed.getTime())
+    ? new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }).format(parsed)
+    : isoDate
+}
+
+function renderSignupBonusBanner() {
+  const host = document.querySelector('#signup-bonus-banner')
+  if (!host) return
+  const b = model.signupBonus
+  if (!b?.active || !b.amount) { host.innerHTML = ''; host.hidden = true; return }
+  host.hidden = false
+  const cta = model.user
+    ? `<a href="/dashboard/verifikasi" data-link class="btn primary compact">Verifikasi Identitas ${icon('arrow-right')}</a>`
+    : button('Daftar & Verifikasi', 'signup', 'primary compact', 'arrow-up-right')
+  host.innerHTML = `<section class="promo-banner signup-bonus-banner"><div class="feature-icon">${icon('sparkles')}</div><div><div class="eyebrow">// BONUS MEMBER BARU</div><h2>Bonus ${rupiah(b.amount)} Member Terverifikasi!</h2><p>Daftar dan selesaikan verifikasi identitas selama periode <strong>${esc(formatPromoDate(b.startDate))} – ${esc(formatPromoDate(b.endDate))}</strong> untuk mendapatkan bonus saldo otomatis.</p></div>${cta}</section>`
+}
+
 function browse() {
   document.title = 'JokiHub — Marketplace Joki Game'
   document.querySelector('#content').innerHTML = `<div class="page-wrap home-page">
@@ -228,12 +256,14 @@ function browse() {
       <div class="hero-coordinate"><i></i><span>JOKIHUB ARENA</span><b>01 / SEASON</b></div>
     </section>
     <div class="trust-strip"><div><span class="feature-icon">${icon('shield')}</span><span><strong>Perlindungan Escrow</strong><small>Saldo ditahan hingga order selesai</small></span></div><div><span class="feature-icon">${icon('swords')}</span><span><strong>Penjoki Terverifikasi</strong><small>Identitas penjoki diperiksa</small></span></div><div><span class="feature-icon">${icon('message')}</span><span><strong>Chat Langsung</strong><small>Koordinasi dalam satu dashboard</small></span></div></div>
+    <div id="signup-bonus-banner" hidden></div>
     <section id="games" class="market-section"><div class="section-head"><div><div class="eyebrow">// PILIH ARENA</div><h2>Game Populer<span>.</span></h2></div><button class="link-btn" data-action="game:all">Semua Game ${icon('arrow-right')}</button></div><div class="game-grid" id="game-grid">${games.map(gameCard).join('')}</div></section>
     <section id="market" class="market-section"><div class="section-head"><div><div class="eyebrow">// TEMUKAN BOOSTER</div><h2>Layanan Joki<span>.</span></h2><p id="results-note" aria-live="polite"></p></div><button class="link-btn" id="all-listings" data-action="all-listings" hidden>Lihat Semua ${icon('arrow-right')}</button></div><div class="filters"><div class="pills">${[['all','Semua Layanan'], ...categories.map(category => [category, category])].map(([value, label]) => `<button class="pill ${model.category === value ? 'active' : ''}" data-action="category:${value}" aria-pressed="${model.category === value}">${label}</button>`).join('')}</div><div class="filter-actions"><button type="button" class="pill slot-pill ${model.onlyAvailable ? 'active' : ''}" data-action="toggle-available" aria-pressed="${model.onlyAvailable}" title="Sembunyikan penjoki yang sudah menangani 5 pesanan aktif">${icon('users')} Slot Tersedia (&lt; 5)</button><label class="sort-control">${icon('filters')}<select id="sort" aria-label="Urutkan layanan"><option value="new">Terbaru</option><option value="low">Harga terendah</option><option value="high">Harga tertinggi</option><option value="rating">Rating</option></select></label></div></div><div class="service-grid" id="results"></div></section>
     <section class="promo-banner"><div class="feature-icon">${icon('gift')}</div><div><div class="eyebrow">// PROGRAM REFERRAL</div><h2>Main bareng, cuan bareng.</h2><p id="promo-copy">${esc(model.promo || 'Ajak teman, dapatkan komisi referral hingga 5%.')}</p></div>${button('Lihat Referral', 'referral', 'glass', 'arrow-up-right')}</section>
     <footer class="page-footer"><strong>JOKIHUB<span>.</span></strong><span>Marketplace joki game Indonesia</span><button class="link-btn" data-action="support">Bantuan ${icon('arrow-up-right')}</button></footer>
   </div>`
   document.querySelector('#sort').value = model.sort
+  renderSignupBonusBanner()
   renderListings()
 }
 
@@ -558,7 +588,7 @@ subscribePWA(state => {
   }
 })
 void drawRoute()
-void api('catalog').then(result => { if (result.listings.length) model.listings = result.listings; model.promo = result.promo; const label = document.querySelector('#promo-copy'); if (label) label.textContent = model.promo; renderListings() }).catch(() => {})
+void api('catalog').then(result => { if (result.listings.length) model.listings = result.listings; model.promo = result.promo; model.signupBonus = result.signupBonus || null; const label = document.querySelector('#promo-copy'); if (label) label.textContent = model.promo; renderSignupBonusBanner(); renderListings() }).catch(() => {})
 void (async () => {
   const params = new URLSearchParams(location.search)
   const tiktokToken = params.get('tiktok_token')

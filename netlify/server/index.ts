@@ -7,9 +7,9 @@ import {
   type Account, ACTIVE_ORDER_STATUSES, type Actor, MAX_BOOSTER_ACTIVE_ORDERS, type MarketSettings, Problem,
   announce, autoHideInactiveBoosterListings, canRefer, catalog, computeSellerOrderStats,
   configuration, createDeal, dealActions, dealExpiresAt, deleteListing, ensure, fresh, getDeal,
-  id, integer, invalidateCatalogCache, invalidateConfigCache, isAccountInactiveTooLong,
-  isAccountOnline, isFirestoreQuotaError, isFirestoreSetupError, isMissingIndexError, locked,
-  onboard, payerFor, saveListing, sendMessage, slugify, staff, sweepExpiredPending, text,
+  getSignupBonusState, id, integer, invalidateCatalogCache, invalidateConfigCache, isAccountInactiveTooLong,
+  isAccountOnline, isFirestoreQuotaError, isFirestoreSetupError, isListingPromoted, isMissingIndexError, locked,
+  onboard, payerFor, promoteListing, saveListing, sendMessage, slugify, staff, sweepExpiredPending, text,
   toggleListingVisibility, uidPattern, updateDeal, uploadProof, type Deal, type Listing,
 } from './market'
 import { identityPreview, reviewIdentity, uploadIdentity, verificationQueue, viewIdentity } from './verification'
@@ -404,10 +404,13 @@ async function dashboard(actor: Actor) {
 
   let people: unknown[] = []
   let financial: unknown[] = []
+  let promoStats = { signupBonusCount: 0, signupBonusTotal: 0, adPromoCount: 0, adPromoRevenue: 0 }
   if (actor.admin) {
-    const [peopleSnap, completedSnap] = await Promise.all([
+    const [peopleSnap, completedSnap, bonusLedgerSnap, promoLedgerSnap] = await Promise.all([
       firestore.collection('accounts').orderBy('createdAt', 'desc').limit(150).get(),
       firestore.collection('transactions').where('status', '==', 'completed').get(),
+      firestore.collection('ledger').where('event', '==', 'signup_bonus').get().catch(() => null),
+      firestore.collection('ledger').where('event', '==', 'promotion_fee').get().catch(() => null),
     ])
     people = peopleSnap.docs.map(d => {
       const p = d.data() as Account
@@ -424,6 +427,14 @@ async function dashboard(actor: Actor) {
       grouped.set(t.kind, g)
     }
     financial = [...grouped.values()]
+    if (bonusLedgerSnap) {
+      promoStats.signupBonusCount = bonusLedgerSnap.docs.length
+      promoStats.signupBonusTotal = bonusLedgerSnap.docs.reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
+    }
+    if (promoLedgerSnap) {
+      promoStats.adPromoCount = promoLedgerSnap.docs.length
+      promoStats.adPromoRevenue = promoLedgerSnap.docs.reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
+    }
   }
 
   const lastAlertId = currentAccount.lastAlertId ?? 0
@@ -432,6 +443,13 @@ async function dashboard(actor: Actor) {
   const adminContact = (currentAccount.role === 'merchant' || actor.admin)
     ? await resolveAdminContact(info)
     : undefined
+  const signupBonusState = getSignupBonusState(info, nowMs)
+  const createdMs = currentAccount.createdAt ? new Date(currentAccount.createdAt).getTime() : 0
+  const newMemberEligible = signupBonusState.active
+    && !currentAccount.signupBonusPaid
+    && Number.isFinite(createdMs)
+    && createdMs >= signupBonusState.startMs
+    && createdMs <= signupBonusState.endMs
   const result = {
     actor: {
       id: actor.id, name: currentAccount.name, slug: currentAccount.slug, role: actor.admin ? 'admin' : currentAccount.role,
@@ -449,6 +467,9 @@ async function dashboard(actor: Actor) {
       roleUpdatedAt: currentAccount.roleUpdatedAt || null,
       activeBuyerOrders,
       activeBoosterOrders,
+      signupBonusPaid: !!currentAccount.signupBonusPaid,
+      signupBonusAmount: currentAccount.signupBonusAmount || 0,
+      signupBonusEligible: newMemberEligible,
     },
     verification: { hasDocument: !!currentAccount.kycDocument, reason: currentAccount.kycRejection || null, requests: verificationRequests },
     info: {
@@ -460,6 +481,29 @@ async function dashboard(actor: Actor) {
       adminTelegram: actor.admin ? (info.adminTelegram || '') : undefined,
       adminEmail: actor.admin ? (info.adminEmail || '') : undefined,
       adminContact,
+      signupBonus: actor.admin
+        ? {
+            enabled: signupBonusState.enabled,
+            active: signupBonusState.active,
+            status: signupBonusState.status,
+            amount: signupBonusState.amount,
+            startDate: signupBonusState.startDate,
+            endDate: signupBonusState.endDate,
+            ...promoStats,
+          }
+        : {
+            active: signupBonusState.active,
+            amount: signupBonusState.active ? signupBonusState.amount : 0,
+            startDate: signupBonusState.active ? signupBonusState.startDate : '',
+            endDate: signupBonusState.active ? signupBonusState.endDate : '',
+          },
+      adPromo: {
+        enabled: !!info.adPromoEnabled,
+        available: !!info.adPromoEnabled && (info.adPromoPrice || 0) > 0 && (info.adPromoDurationHours || 0) >= 1,
+        price: info.adPromoPrice ?? 10000,
+        durationHours: info.adPromoDurationHours ?? 24,
+        ...(actor.admin ? { count: promoStats.adPromoCount, revenue: promoStats.adPromoRevenue } : {}),
+      },
       promo: info.promo, customAuthDomain: info.customAuthDomain || '',
       androidPackageName: actor.admin ? (info.androidPackageName || 'id.jokihub.app') : undefined,
       androidSha256: actor.admin ? (info.androidSha256 || '') : undefined,
@@ -756,7 +800,7 @@ async function moderation(actor: Actor, data: Record<string, unknown>) {
 
 async function storeSettings(actor: Actor, data: Record<string, unknown>) {
   return locked(async tx => {
-    const current = await fresh(tx, actor)
+    const [current, existing] = await Promise.all([fresh(tx, actor), configuration(tx)])
     ensure(current.admin, 'Akses khusus admin.', 403)
     const feeBps = integer(data.feeBps, 10000)
     const referralBps = integer(data.referralBps, feeBps)
@@ -783,12 +827,48 @@ async function storeSettings(actor: Actor, data: Record<string, unknown>) {
     if (adminWhatsapp) ensure(/^\+?[\d -]{8,23}$/.test(adminWhatsapp), 'Nomor WhatsApp admin tidak valid.')
     if (adminEmail) ensure(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail), 'Format email kontak admin tidak valid.')
     const values = {
+      ...existing,
       id: 1, feeBps, referralBps, bank, cashEnabled, merchantMinDeposit, roleSwitchDays,
       adminAccountId: actor.id, adminPhone, adminWhatsapp, adminTelegram, adminEmail,
       promo: text(data.promo, 180), customAuthDomain: rawDomain, androidPackageName, androidSha256,
     }
     tx.set(firestore.collection('settings').doc('market'), values)
     announce(tx, [actor.id], 'settings', 'Pengaturan marketplace diperbarui.')
+  })
+  invalidateConfigCache()
+  invalidateCatalogCache()
+  dashboardCache.clear()
+}
+
+async function storePromoSettings(actor: Actor, data: Record<string, unknown>) {
+  return locked(async tx => {
+    const [current, existing] = await Promise.all([fresh(tx, actor), configuration(tx)])
+    ensure(current.admin, 'Akses khusus admin.', 403)
+    const mode = text(data.mode ?? 'all', 20, 1)
+    let patch: Partial<MarketSettings> = {}
+
+    if (mode === 'signup_bonus' || mode === 'all') {
+      const signupBonusEnabled = data.signupBonusEnabled === true
+      const signupBonusAmount = integer(data.signupBonusAmount ?? 0, 10_000_000, signupBonusEnabled ? 1000 : 0)
+      const signupBonusStartDate = text(data.signupBonusStartDate ?? '', 10)
+      const signupBonusEndDate = text(data.signupBonusEndDate ?? '', 10)
+      const dateRe = /^\d{4}-\d{2}-\d{2}$/
+      if (signupBonusEnabled || signupBonusStartDate || signupBonusEndDate) {
+        ensure(dateRe.test(signupBonusStartDate) && dateRe.test(signupBonusEndDate), 'Tanggal mulai dan berakhir promo wajib diisi dengan format yang benar.')
+        ensure(signupBonusStartDate <= signupBonusEndDate, 'Tanggal berakhir promo tidak boleh lebih awal dari tanggal mulai.')
+      }
+      patch = { ...patch, signupBonusEnabled, signupBonusAmount, signupBonusStartDate, signupBonusEndDate }
+    }
+
+    if (mode === 'ad_promo' || mode === 'all') {
+      const adPromoEnabled = data.adPromoEnabled === true
+      const adPromoPrice = integer(data.adPromoPrice ?? 10000, 100_000_000, adPromoEnabled ? 1000 : 0)
+      const adPromoDurationHours = integer(data.adPromoDurationHours ?? 24, 720, 1)
+      patch = { ...patch, adPromoEnabled, adPromoPrice, adPromoDurationHours }
+    }
+
+    tx.set(firestore.collection('settings').doc('market'), { ...existing, ...patch, id: 1 })
+    announce(tx, [actor.id], 'settings', mode === 'signup_bonus' ? 'Pengaturan bonus pendaftaran member baru diperbarui.' : mode === 'ad_promo' ? 'Pengaturan promosi iklan penjoki diperbarui.' : 'Pengaturan promo diperbarui.')
   })
   invalidateConfigCache()
   invalidateCatalogCache()
@@ -1094,17 +1174,29 @@ export default async function handler(request: Request, context: Context) {
       const avgRating = reviewCount
         ? Number((ratingRows.reduce((sum, r) => sum + ((r.rating as number) || 0), 0) / reviewCount).toFixed(1))
         : undefined
-      const services = activeListingRows.map(l => ({
-        id: l.id, game: l.game, category: l.category, title: l.title, description: l.description,
-        price: l.price, durationHours: l.durationHours, seller: seller.name, slug: seller.slug,
-        online: sellerOnline, lastSeenAt: seller.lastSeenAt || null,
-        rating: avgRating, reviews: reviewCount || undefined,
-        completedOrders: sellerStats.completedOrders,
-        winRate: sellerStats.winRate,
-        activeOrders: sellerStats.activeOrders,
-        maxActiveOrders: sellerStats.maxActiveOrders,
-        slotFull: sellerStats.slotFull,
-      }))
+      const nowMs = Date.now()
+      const services = activeListingRows.map(l => {
+        const promoted = isListingPromoted(l, nowMs)
+        return {
+          id: l.id, game: l.game, category: l.category, title: l.title, description: l.description,
+          price: l.price, durationHours: l.durationHours, seller: seller.name, slug: seller.slug,
+          online: sellerOnline, lastSeenAt: seller.lastSeenAt || null,
+          rating: avgRating, reviews: reviewCount || undefined,
+          completedOrders: sellerStats.completedOrders,
+          winRate: sellerStats.winRate,
+          activeOrders: sellerStats.activeOrders,
+          maxActiveOrders: sellerStats.maxActiveOrders,
+          slotFull: sellerStats.slotFull,
+          promoted,
+          promotedUntil: promoted ? (l.promotedUntil || null) : null,
+          _promotedAt: l.promotedAt || '',
+          _createdAt: l.createdAt || '',
+        }
+      }).sort((a, b) => {
+        if (b.promoted !== a.promoted) return Number(b.promoted) - Number(a.promoted)
+        if (a.promoted && b.promoted) return b._promotedAt.localeCompare(a._promotedAt)
+        return b._createdAt.localeCompare(a._createdAt)
+      }).map(({ _promotedAt, _createdAt, ...clean }) => clean)
       const ratings = ratingRows.map(r => ({ rating: r.rating, body: r.body, created: r.createdAt }))
       return json({
         name: seller.name, slug: seller.slug, bio: seller.bio,
@@ -1152,6 +1244,9 @@ export default async function handler(request: Request, context: Context) {
       if (param && extension === 'review' && method === 'POST') {
         ensure(actor.admin, 'Akses khusus admin.', 403)
         await reviewIdentity(actor, param, await fields(request), production)
+        dashboardCache.delete(param)
+        dashboardCache.delete(actor.id)
+        invalidateCatalogCache()
         return json({ ok: true })
       }
       throw new Problem('Halaman tidak ditemukan.', 404)
@@ -1193,11 +1288,13 @@ export default async function handler(request: Request, context: Context) {
     else if (route === 'notifications' && param === 'read') await markNotificationsRead(actor, data)
     else if (route === 'listings' && !param) await saveListing(actor, data)
     else if (route === 'listings' && param && extension === 'toggle') await toggleListingVisibility(actor, param, data.active === true)
+    else if (route === 'listings' && param && extension === 'promote') { await promoteListing(actor, param, data.key); dashboardCache.delete(actor.id) }
     else if (route === 'listings' && param && extension === 'delete') await deleteListing(actor, param)
     else if (route === 'merchant-ad' && !param) await merchantAdAction(actor, data)
     else if (route === 'tickets' && !extension) await ticketAction(actor, data, param)
     else if (route === 'admin' && param === 'accounts') await moderation(actor, data)
     else if (route === 'admin' && param === 'settings') await storeSettings(actor, data)
+    else if (route === 'admin' && param === 'promo') await storePromoSettings(actor, data)
     else throw new Problem('Halaman tidak ditemukan.', 404)
     return json({ ok: true })
   } catch (error) {

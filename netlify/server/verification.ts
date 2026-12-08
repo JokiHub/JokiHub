@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { bucket, firestore } from '../../db/index'
-import { type Account, type Actor, announce, ensure, fresh, id, isMissingIndexError, locked, staff, text } from './market'
+import { type Account, type Actor, announce, configuration, ensure, fresh, getSignupBonusState, id, isMissingIndexError, locked, staff, text } from './market'
 
 const documentLimit = 3 * 1024 * 1024
 const previewLifetime = 120
@@ -150,17 +150,49 @@ export async function reviewIdentity(actor: Actor, accountId: string, data: Reco
   await locked(async tx => {
     const admin = await fresh(tx, actor)
     const accRef = firestore.collection('accounts').doc(owner)
-    const snap = await tx.get(accRef)
+    const [snap, config] = await Promise.all([tx.get(accRef), configuration(tx)])
     const account = snap.data() as Account | undefined
     ensure(account?.kycDocument && account.kyc === 'pending' && account.role !== 'assistant' && version(account.kycDocument) === data.version, 'Pengajuan telah berubah atau tidak lagi menunggu pemeriksaan.', 409)
+    const nikBonusRef = account.kycNik ? firestore.collection('signupBonusNiks').doc(account.kycNik) : null
+    const nikBonusSnap = decision === 'approve' && nikBonusRef ? await tx.get(nikBonusRef) : null
     const [exists] = await bucket().file(documentPath(production, account.kycDocument)).exists()
     ensure(exists, 'Dokumen tidak tersedia pada lingkungan ini.', 404)
-    tx.update(accRef, {
+
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    const bonusState = getSignupBonusState(config, nowMs)
+    const createdMs = account.createdAt ? new Date(account.createdAt).getTime() : 0
+    const isNewMemberInPromo = Number.isFinite(createdMs) && createdMs >= bonusState.startMs && createdMs <= bonusState.endMs
+    const grantBonus = decision === 'approve'
+      && bonusState.active
+      && bonusState.amount > 0
+      && isNewMemberInPromo
+      && !account.signupBonusPaid
+      && (!nikBonusSnap || !nikBonusSnap.exists)
+
+    const patch: Record<string, unknown> = {
       kyc: decision === 'approve' ? 'approved' : 'rejected',
-      kycUpdated: new Date().toISOString(),
+      kycUpdated: nowIso,
       kycReviewerId: admin.id,
       kycRejection: reason,
-    })
-    announce(tx, [owner], 'verification', decision === 'approve' ? 'Verifikasi identitas disetujui.' : 'Verifikasi identitas ditolak. Lihat alasan di dashboard verifikasi.')
+    }
+    if (grantBonus) {
+      const nextAvail = (account.available || 0) + bonusState.amount
+      ensure(nextAvail <= 9007199254740991, 'Saldo melebihi batas.', 409)
+      patch.available = nextAvail
+      patch.signupBonusPaid = true
+      patch.signupBonusAmount = bonusState.amount
+      patch.signupBonusPaidAt = nowIso
+      if (nikBonusRef) tx.set(nikBonusRef, { accountId: owner, amount: bonusState.amount, createdAt: nowIso })
+      const bonusLedgerRef = firestore.collection('ledger').doc(randomUUID())
+      tx.set(bonusLedgerRef, { id: bonusLedgerRef.id, transactionId: null, accountId: owner, event: 'signup_bonus', available: bonusState.amount, held: 0, created: nowIso })
+      const promoExpenseRef = firestore.collection('ledger').doc(randomUUID())
+      tx.set(promoExpenseRef, { id: promoExpenseRef.id, transactionId: null, accountId: null, event: 'signup_bonus_promo', available: -bonusState.amount, held: 0, created: nowIso })
+    }
+    tx.update(accRef, patch)
+    const approveMsg = grantBonus
+      ? `Verifikasi identitas disetujui. Selamat! Bonus pendaftaran member baru sebesar Rp${new Intl.NumberFormat('id-ID').format(bonusState.amount)} masuk ke saldo Anda.`
+      : 'Verifikasi identitas disetujui.'
+    announce(tx, [owner], 'verification', decision === 'approve' ? approveMsg : 'Verifikasi identitas ditolak. Lihat alasan di dashboard verifikasi.')
   })
 }

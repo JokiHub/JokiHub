@@ -5,10 +5,23 @@ const statusLabels = { pending: 'Menunggu', active: 'Diproses', confirmation: 'K
 const kindLabels = { order: 'Pesanan', deposit: 'Deposit', withdrawal: 'Penarikan', merchant_deposit: 'Deposit merchant', merchant_withdrawal: 'Penarikan merchant' }
 const kycLabels = { unverified: 'Belum terverifikasi', pending: 'Menunggu Verifikasi Admin', approved: 'Terverifikasi', rejected: 'Verifikasi ditolak' }
 const actionLabels = { accept: 'Terima & Konfirmasi', finish: 'Tandai Order Selesai', confirm: 'Konfirmasi Hasil', verify_proof: 'Verifikasi Bukti & Konfirmasi', refund: 'Kembalikan Saldo', release: 'Selesaikan & Lepas Saldo', cancel: 'Batalkan', dispute: 'Ajukan Banding', proof: 'Kirim Bukti Transfer', review: 'Beri Ulasan' }
-const tabs = { beranda: ['Ringkasan','grid'], pesanan: ['Pesanan','package'], dompet: ['Dompet','wallet'], layanan: ['Layanan Saya','swords'], referral: ['Referral','gift'], aktivitas: ['Aktivitas','bell'], profil: ['Profil','user'], verifikasi: ['Verifikasi','shield'], bantuan: ['Bantuan','ticket'], akun: ['Kelola Akun','users'], laporan: ['Laporan','chart'], pengaturan: ['Pengaturan','settings'] }
+const tabs = { beranda: ['Ringkasan','grid'], pesanan: ['Pesanan','package'], dompet: ['Dompet','wallet'], layanan: ['Layanan Saya','swords'], referral: ['Referral','gift'], aktivitas: ['Aktivitas','bell'], profil: ['Profil','user'], verifikasi: ['Verifikasi','shield'], bantuan: ['Bantuan','ticket'], akun: ['Kelola Akun','users'], laporan: ['Laporan','chart'], promo: ['Promo & Bonus','sparkles'], pengaturan: ['Pengaturan','settings'] }
 const isStaff = actor => ['admin','assistant'].includes(actor.role)
 const badge = (label, tone = '') => `<span class="status-badge ${esc(tone)}">${esc(label)}</span>`
 const notice = message => `<div class="callout">${icon('alert')}<span>${message}</span></div>`
+const promoNotice = message => `<div class="callout promo-callout">${icon('sparkles')}<span>${message}</span></div>`
+const formatPromoDuration = hours => {
+  const h = Math.max(1, Number(hours || 24))
+  if (h % 24 === 0) return `${h} jam (${h / 24} hari)`
+  return `${h} jam`
+}
+const formatPromoDate = isoDate => {
+  if (!isoDate) return '-'
+  const parsed = new Date(`${isoDate}T00:00:00+07:00`)
+  return Number.isFinite(parsed.getTime())
+    ? new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }).format(parsed)
+    : isoDate
+}
 const dashLink = (path, label, glyph) => `<a class="btn secondary" href="/dashboard/${path}" data-link>${glyph ? icon(glyph) : ''}${label}</a>`
 const form = (name, inner, label, extra = '') => `<form class="form" data-form="${name}" ${extra}>${inner}${submit(label)}</form>`
 const checkbox = (name, label, checked = false, required = false) => `<label class="checkbox"><input type="checkbox" name="${name}" ${checked ? 'checked' : ''} ${required ? 'required' : ''}><span>${label}</span></label>`
@@ -182,7 +195,11 @@ function summary(snapshot) {
   const staff = isStaff(actor)
   const stats = staff ? [ ['Pesanan aktif', deals.filter(item => item.kind === 'order' && !['completed','cancelled'].includes(item.status)).length, 'package'], ['Banding terbuka', deals.filter(item => item.status === 'disputed').length, 'alert'], ['Transfer menunggu', deals.filter(item => item.kind !== 'order' && item.status === 'pending').length, 'wallet'] ]
     : [['Saldo tersedia', rupiah(actor.available), 'wallet'], ['Saldo ditahan', rupiah(actor.held), 'shield'], ['Komisi referral', rupiah(referrals), 'gift'], ['Jumlah referral', `${snapshot.referralCount ?? 0} orang`, 'users']]
+  const signupBonusAlert = !staff && actor.kyc !== 'approved' && actor.signupBonusEligible && info.signupBonus?.active
+    ? promoNotice(`<strong>Promo Member Baru:</strong> Selesaikan verifikasi identitas sebelum <strong>${esc(formatPromoDate(info.signupBonus.endDate))}</strong> dan dapatkan bonus saldo <strong>${rupiah(info.signupBonus.amount)}</strong>. <a href="/dashboard/verifikasi" data-link>Verifikasi sekarang</a>.`)
+    : ''
   return `<div class="stats-grid">${stats.map(([label, value, glyph]) => `<article class="stat-tile"><span class="feature-icon">${icon(glyph)}</span><small>${label}</small><strong>${value}</strong></article>`).join('')}</div>
+    ${signupBonusAlert}
     ${!staff && !info.cashEnabled ? notice('Transfer bank belum diaktifkan. Jangan mengirim uang ke rekening mana pun atas nama JokiHub.') : ''}
     ${panel('Transaksi terbaru', transactionList(deals.slice(0, 8), 'pesanan', staff))}
     ${!staff ? topReferrersPanel(snapshot) : ''}`
@@ -366,21 +383,36 @@ function profile(snapshot) {
   return `${panel('Pengaturan Profil', form('profile', `${rolePick}${field('Nama tampilan', input('name', { value: actor.name, length: 65 }))}${field('URL profil', input('slug', { value: actor.slug, length: 45 }), 'Format publik penjoki: /joki/nama-kamu')}${field(actor.role === 'merchant' ? 'Deskripsi iklan' : 'Bio', textarea('bio', actor.bio, 'Ceritakan tentang dirimu.', false))}${contacts}${business}`, 'Simpan Profil'))}${verification}${actor.role === 'booster' && actor.kyc === 'approved' ? `<a class="btn secondary" href="/joki/${esc(actor.slug)}" data-link>${icon('external')} Lihat Profil Publik</a>` : ''}`
 }
 
-function verificationView({ actor, verification }) {
+function verificationView({ actor, verification, info }) {
   if (actor.role === 'admin') {
     const roleLabels = { user: 'Pemain', booster: 'Penjoki', merchant: 'Merchant' }
     return panel('Antrean Verifikasi Identitas', verification.requests.length ? `<div class="transaction-list">${verification.requests.map(item => `<div class="transaction-row"><span class="feature-icon">${icon('shield')}</span><div class="row-main"><strong>${esc(item.fullName || item.name)}</strong><small>${esc(roleLabels[item.role])} · ${esc(item.postalCode || 'Kode pos belum ada')} · ${date(item.submitted)}</small></div>${button('Periksa Dokumen', `dash-identity:${esc(item.id)}`, 'secondary', 'shield')}</div>`).join('')}</div>` : boxEmpty('Tidak ada pengajuan', 'Dokumen yang baru dikirim akan muncul di sini.', 'shield'), 'Periksa foto identitas sebelum mengambil keputusan. Jangan menyalin atau membagikan dokumen.')
   }
   const canUpload = ['unverified', 'rejected'].includes(actor.kyc)
   const statusText = { unverified: 'Isi data sesuai identitas lalu unggah foto KTP atau identitas resmi.', pending: 'Dokumen sudah diterima. Hasil pemeriksaan akan muncul di halaman ini.', approved: 'Identitas kamu sudah disetujui.', rejected: 'Unggah foto baru setelah memperbaiki masalah pada dokumen sebelumnya.' }
+  const bonusBanner = actor.kyc !== 'approved' && actor.signupBonusEligible && info.signupBonus?.active
+    ? promoNotice(`<strong>Promo Member Baru Aktif!</strong> Anda berhak mendapatkan bonus saldo <strong>${rupiah(info.signupBonus.amount)}</strong> setelah verifikasi identitas disetujui (berlaku ${esc(formatPromoDate(info.signupBonus.startDate))} – ${esc(formatPromoDate(info.signupBonus.endDate))}).`)
+    : actor.signupBonusPaid && actor.signupBonusAmount > 0
+      ? promoNotice(`Bonus pendaftaran member baru sebesar <strong>${rupiah(actor.signupBonusAmount)}</strong> telah masuk ke saldo Anda.`)
+      : ''
   const identity = verification.identity || {}
   const identityForm = `${field('Nama lengkap sesuai identitas', input('fullName', { value: identity.fullName || '', length: 100 }))}${field('Alamat lengkap', textarea('address', identity.address || '', 'Jalan, nomor, kelurahan, kecamatan, kota/kabupaten'))}${field('Kode pos', input('postalCode', { value: identity.postalCode || '', type: 'text', length: 5 }))}${field('NIK', input('nik', { value: identity.nik || '', type: 'text', length: 16 }))}${field('Foto KTP atau identitas resmi', '<input name="document" type="file" accept="image/jpeg,image/png" required>', 'JPEG atau PNG, maksimal 3 MB. Pastikan tulisan terbaca dan foto tidak terpotong.')}`
-  if (canUpload) return panel('Verifikasi Identitas', `<div class="action-row">${badge(kycLabels[actor.kyc], actor.kyc === 'rejected' ? 'cancelled' : 'pending')}</div><p>${statusText[actor.kyc]}</p>${actor.kyc === 'rejected' && verification.reason ? notice(`<strong>Alasan penolakan:</strong> ${esc(verification.reason)}`) : ''}${form('identity', identityForm, actor.kyc === 'rejected' ? 'Unggah Ulang Dokumen' : 'Kirim untuk Verifikasi')}`, 'Isi data sesuai identitas sebelum mengunggah dokumen. Data disimpan secara privat dan hanya dapat dilihat oleh kamu dan admin yang berwenang.')
-  return panel('Verifikasi Identitas', `<div class="action-row">${badge(kycLabels[actor.kyc], actor.kyc === 'approved' ? 'completed' : actor.kyc === 'rejected' ? 'cancelled' : 'pending')}${verification.hasDocument ? button('Lihat Dokumen Saya', `dash-identity:${esc(actor.id)}`, 'secondary', 'shield') : ''}</div><p>${statusText[actor.kyc]}</p>${actor.kyc === 'rejected' && verification.reason ? notice(`<strong>Alasan penolakan:</strong> ${esc(verification.reason)}`) : ''}${canUpload ? form('identity', field('Foto KTP atau identitas resmi', '<input name="document" type="file" accept="image/jpeg,image/png" required>', 'JPEG atau PNG, maksimal 3 MB. Pastikan tulisan terbaca dan foto tidak terpotong.'), actor.kyc === 'rejected' ? 'Unggah Ulang Dokumen' : 'Kirim untuk Verifikasi') : ''}`, 'Dokumen disimpan secara privat dan hanya dapat dilihat oleh kamu dan admin yang berwenang.')
+  if (canUpload) return panel('Verifikasi Identitas', `${bonusBanner}<div class="action-row">${badge(kycLabels[actor.kyc], actor.kyc === 'rejected' ? 'cancelled' : 'pending')}</div><p>${statusText[actor.kyc]}</p>${actor.kyc === 'rejected' && verification.reason ? notice(`<strong>Alasan penolakan:</strong> ${esc(verification.reason)}`) : ''}${form('identity', identityForm, actor.kyc === 'rejected' ? 'Unggah Ulang Dokumen' : 'Kirim untuk Verifikasi')}`, 'Isi data sesuai identitas sebelum mengunggah dokumen. Data disimpan secara privat dan hanya dapat dilihat oleh kamu dan admin yang berwenang.')
+  return panel('Verifikasi Identitas', `${bonusBanner}<div class="action-row">${badge(kycLabels[actor.kyc], actor.kyc === 'approved' ? 'completed' : actor.kyc === 'rejected' ? 'cancelled' : 'pending')}${verification.hasDocument ? button('Lihat Dokumen Saya', `dash-identity:${esc(actor.id)}`, 'secondary', 'shield') : ''}</div><p>${statusText[actor.kyc]}</p>${actor.kyc === 'rejected' && verification.reason ? notice(`<strong>Alasan penolakan:</strong> ${esc(verification.reason)}`) : ''}${canUpload ? form('identity', field('Foto KTP atau identitas resmi', '<input name="document" type="file" accept="image/jpeg,image/png" required>', 'JPEG atau PNG, maksimal 3 MB. Pastikan tulisan terbaca dan foto tidak terpotong.'), actor.kyc === 'rejected' ? 'Unggah Ulang Dokumen' : 'Kirim untuk Verifikasi') : ''}`, 'Dokumen disimpan secara privat dan hanya dapat dilihat oleh kamu dan admin yang berwenang.')
 }
 
 function listingView(snapshot) {
-  return panel('Kelola Jasa Joki', `${notice('Iklan jasa joki otomatis disembunyikan apabila akun tidak aktif maksimal 7 hari.')}${snapshot.actor.kyc !== 'approved' ? notice('Verifikasi identitas disetujui terlebih dahulu sebelum mendaftar sebagai penjoki atau memasang layanan.') : button('Pasang Jasa', 'dash-listing', 'primary', 'plus')}<div class="transaction-list">${snapshot.ownListings.length ? snapshot.ownListings.map(item => `<div class="transaction-row listing-row"><span class="feature-icon">${icon('gamepad')}</span><div class="row-main"><strong>${esc(item.title)}</strong><small>${esc(games.find(game => game.id === item.game)?.name || item.game)} · ${rupiah(item.price)} · ${esc(formatDuration(item.durationHours || 24))}</small></div>${badge(item.active ? 'Ditampilkan' : 'Disembunyikan', item.active ? 'completed' : 'pending')}<div class="listing-actions">${item.active ? button('Sembunyikan', `dash-listing-hide:${esc(item.id)}`, 'secondary compact') : button('Tampilkan', `dash-listing-show:${esc(item.id)}`, 'primary compact')}${button('Edit', `dash-listing:${esc(item.id)}`, 'secondary compact')}${button('Hapus', `dash-listing-delete:${esc(item.id)}`, 'danger compact')}</div></div>`).join('') : boxEmpty('Belum ada jasa', 'Pasang listing pertamamu untuk mulai menjual.', 'gamepad')}</div>`)
+  const { actor, info, ownListings } = snapshot
+  const adPromo = info.adPromo
+  const nowMs = Date.now()
+  const promoBanner = adPromo?.available
+    ? promoNotice(`<strong>Promosi Iklan Penjoki:</strong> Tempatkan iklan jasa Anda di <strong>urutan teratas</strong> katalog! Biaya <strong>${rupiah(adPromo.price)}</strong> untuk durasi <strong>${esc(formatPromoDuration(adPromo.durationHours))}</strong> (dipotong dari saldo tersedia).`)
+    : notice('Fitur promosi iklan urutan teratas belum diaktifkan oleh admin.')
+  return panel('Kelola Jasa Joki', `${promoBanner}${notice('Iklan jasa joki otomatis disembunyikan apabila akun tidak aktif maksimal 7 hari.')}${actor.kyc !== 'approved' ? notice('Verifikasi identitas disetujui terlebih dahulu sebelum mendaftar sebagai penjoki atau memasang layanan.') : button('Pasang Jasa', 'dash-listing', 'primary', 'plus')}<div class="transaction-list">${ownListings.length ? ownListings.map(item => {
+    const isPromoted = !!item.promotedUntil && new Date(item.promotedUntil).getTime() > nowMs
+    const canPromote = !!adPromo?.available && actor.kyc === 'approved' && item.active
+    return `<div class="transaction-row listing-row"><span class="feature-icon">${icon('gamepad')}</span><div class="row-main"><strong>${esc(item.title)}</strong><small>${esc(games.find(game => game.id === item.game)?.name || item.game)} · ${rupiah(item.price)} · ${esc(formatDuration(item.durationHours || 24))}${isPromoted ? ` · Promosi aktif s/d ${esc(date(item.promotedUntil))}` : ''}</small></div>${isPromoted ? badge('Dipromosikan', 'promoted') : ''}${badge(item.active ? 'Ditampilkan' : 'Disembunyikan', item.active ? 'completed' : 'pending')}<div class="listing-actions">${canPromote ? button(isPromoted ? 'Perpanjang Promosi' : 'Promosikan', `dash-listing-promote:${esc(item.id)}`, isPromoted ? 'secondary compact' : 'primary compact', 'sparkles') : ''}${item.active ? button('Sembunyikan', `dash-listing-hide:${esc(item.id)}`, 'secondary compact') : button('Tampilkan', `dash-listing-show:${esc(item.id)}`, 'primary compact')}${button('Edit', `dash-listing:${esc(item.id)}`, 'secondary compact')}${button('Hapus', `dash-listing-delete:${esc(item.id)}`, 'danger compact')}</div></div>`
+  }).join('') : boxEmpty('Belum ada jasa', 'Pasang listing pertamamu untuk mulai menjual.', 'gamepad')}</div>`)
 }
 
 function referralView(snapshot) {
@@ -409,9 +441,27 @@ function financialView(snapshot) {
   return panel('Rekap Transaksi Selesai', `<a class="btn primary" href="/api/admin/export">${icon('download')} Ekspor CSV</a><div class="transaction-list">${snapshot.financial.length ? snapshot.financial.map(row => `<div class="transaction-row"><div class="row-main"><strong>${esc(kindLabels[row.kind])}</strong><small>${esc(row.total)} transaksi · Komisi ${rupiah(row.commission)} · Biaya bersih ${rupiah(row.fee)}</small></div><strong>${rupiah(row.volume)}</strong></div>`).join('') : boxEmpty('Belum ada data keuangan', 'Rekap dihitung dari transaksi berstatus selesai.', 'chart')}</div>`, 'CSV mengekspor seluruh status transaksi tanpa detail rekening dan kontak.')
 }
 
+function promoAdminView(snapshot) {
+  const { info } = snapshot
+  const sb = info.signupBonus || {}
+  const ap = info.adPromo || {}
+  const sbStatusMap = {
+    active: ['Promo Aktif', 'completed'],
+    scheduled: ['Terjadwal', 'pending'],
+    expired: ['Berakhir', 'cancelled'],
+    disabled: ['Nonaktif', ''],
+  }
+  const [sbLabel, sbTone] = sbStatusMap[sb.status] || ['Nonaktif', '']
+  const apStatus = ap.available ? badge('Aktif', 'completed') : badge('Nonaktif')
+  return `${panel('Bonus Pendaftaran Member Baru', `<div class="action-row">${badge(sbLabel, sbTone)}<span class="promo-stat-chip">${icon('users')} ${esc(sb.signupBonusCount || 0)} penerima · Total ${rupiah(sb.signupBonusTotal || 0)}</span></div>
+    ${form('promo-bonus', `${checkbox('signupBonusEnabled', 'Aktifkan bonus pendaftaran khusus member baru yang terverifikasi', !!sb.enabled)}${field('Jumlah bonus (Rp)', input('signupBonusAmount', { type: 'number', min: 0, max: 10000000, step: '1', value: sb.amount || 0 }), 'Minimal Rp1.000 saat bonus diaktifkan. Saldo langsung masuk ke dompet pengguna setelah KYC disetujui admin.')}<div class="date-range-grid">${field('Dari tanggal', input('signupBonusStartDate', { type: 'date', value: sb.startDate || '', required: false }))}${field('Sampai tanggal', input('signupBonusEndDate', { type: 'date', value: sb.endDate || '', required: false }))}</div>${notice('Berlaku 1 kali per akun/NIK untuk member baru yang mendaftar dan verifikasi identitasnya disetujui dalam periode tanggal di atas (waktu WIB).')}`, 'Simpan Bonus Pendaftaran')}`)}
+    ${panel('Promosi Iklan Penjoki (Urutan Teratas)', `<div class="action-row">${apStatus}<span class="promo-stat-chip">${icon('sparkles')} ${esc(ap.count || 0)} promosi dibeli · Pendapatan ${rupiah(ap.revenue || 0)}</span></div>
+    ${form('promo-ad', `${checkbox('adPromoEnabled', 'Aktifkan fitur promosi iklan penjoki', !!ap.enabled)}${field('Biaya promosi iklan (Rp)', input('adPromoPrice', { type: 'number', min: 0, max: 100000000, step: '1', value: ap.price ?? 10000 }), 'Dipungut dari saldo tersedia penjoki setiap kali mempromosikan atau memperpanjang promosi iklan.')}${field('Durasi / waktu promosi (jam)', input('adPromoDurationHours', { type: 'number', min: 1, max: 720, step: '1', value: ap.durationHours ?? 24 }), 'Contoh: 24 jam = 1 hari, 72 jam = 3 hari, 168 jam = 7 hari (maksimal 720 jam).')}`, 'Simpan Pengaturan Promosi')}`)}`
+}
+
 function settingsView(snapshot) {
   const { info } = snapshot
-  return panel('Kebijakan Marketplace', form('settings', `${field('Biaya admin (%)', input('feeBps', { type: 'number', min: 0, max: 100, step: '0.01', value: info.feeBps / 100 }))}${field('Komisi referral (%)', input('referralBps', { type: 'number', min: 0, max: 100, step: '0.01', value: info.referralBps / 100 }), 'Komisi diambil dari biaya admin dan nilainya tidak boleh melebihi biaya admin.')}${field('Batas minimal deposit merchant (Rp)', input('merchantMinDeposit', { type: 'number', min: 1000, max: 100000000, step: '1', value: info.merchantMinDeposit || 10000 }), 'Nominal minimum yang dapat diajukan merchant saat deposit ke platform.')}${field('Durasi minimal ganti peran (hari)', input('roleSwitchDays', { type: 'number', min: 0, max: 365, step: '1', value: info.roleSwitchDays ?? 1 }), 'Batas waktu tunggu (dalam hari) sebelum pemain, penjoki, atau merchant boleh mengganti perannya lagi. Isi 0 untuk tanpa jeda.')}${field('Teks banner promosi', input('promo', { value: info.promo, length: 180, required: false }))}${field('Domain kustom login Google (authDomain)', input('customAuthDomain', { value: info.customAuthDomain || '', length: 120, required: false, placeholder: 'Contoh: jokihub.id atau domain-web-anda' }), 'Opsional. Pastikan https://domain-anda/__/auth/handler sudah ditambahkan di Authorized redirect URIs Google Cloud & Authorized domains Firebase.')}${field('Package ID Android Play Store (TWA)', input('androidPackageName', { value: info.androidPackageName || 'id.jokihub.app', length: 120, required: false, placeholder: 'id.jokihub.app' }), 'Dipakai untuk verifikasi Digital Asset Links (/.well-known/assetlinks.json) saat memaketkan aplikasi ke Google Play Store.')}${field('SHA-256 Fingerprint Play Console', textarea('androidSha256', info.androidSha256 || '', 'Contoh: AA:BB:CC:... (pisahkan dengan baris baru jika lebih dari satu)', false), 'Salin SHA-256 certificate fingerprint dari Google Play Console → App Integrity atau keystore rilis agar aplikasi Android berjalan full-screen tanpa address bar.')}${field('Rekening penerima untuk merchant', input('bank', { value: info.bank, length: 180, required: false, placeholder: 'Bank · nomor rekening · atas nama' }))}${field('WhatsApp Admin (untuk merchant)', input('adminWhatsapp', { value: info.adminWhatsapp || '', type: 'tel', length: 24, required: false, placeholder: 'Contoh: 081234567890' }), 'Ditampilkan kepada merchant saat melakukan deposit agar dapat menghubungi admin.')}${field('No. HP / Telepon Admin', input('adminPhone', { value: info.adminPhone || '', type: 'tel', length: 24, required: false, placeholder: 'Contoh: 081234567890' }))}${field('Telegram Admin', input('adminTelegram', { value: info.adminTelegram ? `@${info.adminTelegram}` : '', length: 64, required: false, placeholder: 'Contoh: @admin_jokihub' }))}${field('Email Kontak Admin (opsional)', input('adminEmail', { value: info.adminEmail || '', type: 'email', length: 120, required: false, placeholder: 'Contoh: admin@jokihub.id' }))}${checkbox('cashEnabled','Aktifkan transaksi melalui transfer bank', info.cashEnabled)}${checkbox('operationalReady','Saya telah meninjau kewajiban operasional dan kepatuhan, rekening, verifikasi identitas manual, serta prosedur rekonsiliasi.')}${notice('Transfer bank dinonaktifkan secara default. Aktifkan hanya setelah alur pembayaran, verifikasi, dan kepatuhan ditinjau.')}`, 'Simpan Pengaturan'))
+  return `${promoNotice('Pengaturan <strong>Bonus Pendaftaran Member Baru</strong> dan <strong>Promosi Iklan Penjoki</strong> tersedia di tab <a href="/dashboard/promo" data-link>Promo &amp; Bonus</a>.')}${panel('Kebijakan Marketplace', form('settings', `${field('Biaya admin (%)', input('feeBps', { type: 'number', min: 0, max: 100, step: '0.01', value: info.feeBps / 100 }))}${field('Komisi referral (%)', input('referralBps', { type: 'number', min: 0, max: 100, step: '0.01', value: info.referralBps / 100 }), 'Komisi diambil dari biaya admin dan nilainya tidak boleh melebihi biaya admin.')}${field('Batas minimal deposit merchant (Rp)', input('merchantMinDeposit', { type: 'number', min: 1000, max: 100000000, step: '1', value: info.merchantMinDeposit || 10000 }), 'Nominal minimum yang dapat diajukan merchant saat deposit ke platform.')}${field('Durasi minimal ganti peran (hari)', input('roleSwitchDays', { type: 'number', min: 0, max: 365, step: '1', value: info.roleSwitchDays ?? 1 }), 'Batas waktu tunggu (dalam hari) sebelum pemain, penjoki, atau merchant boleh mengganti perannya lagi. Isi 0 untuk tanpa jeda.')}${field('Teks banner promosi', input('promo', { value: info.promo, length: 180, required: false }))}${field('Domain kustom login Google (authDomain)', input('customAuthDomain', { value: info.customAuthDomain || '', length: 120, required: false, placeholder: 'Contoh: jokihub.id atau domain-web-anda' }), 'Opsional. Pastikan https://domain-anda/__/auth/handler sudah ditambahkan di Authorized redirect URIs Google Cloud & Authorized domains Firebase.')}${field('Package ID Android Play Store (TWA)', input('androidPackageName', { value: info.androidPackageName || 'id.jokihub.app', length: 120, required: false, placeholder: 'id.jokihub.app' }), 'Dipakai untuk verifikasi Digital Asset Links (/.well-known/assetlinks.json) saat memaketkan aplikasi ke Google Play Store.')}${field('SHA-256 Fingerprint Play Console', textarea('androidSha256', info.androidSha256 || '', 'Contoh: AA:BB:CC:... (pisahkan dengan baris baru jika lebih dari satu)', false), 'Salin SHA-256 certificate fingerprint dari Google Play Console → App Integrity atau keystore rilis agar aplikasi Android berjalan full-screen tanpa address bar.')}${field('Rekening penerima untuk merchant', input('bank', { value: info.bank, length: 180, required: false, placeholder: 'Bank · nomor rekening · atas nama' }))}${field('WhatsApp Admin (untuk merchant)', input('adminWhatsapp', { value: info.adminWhatsapp || '', type: 'tel', length: 24, required: false, placeholder: 'Contoh: 081234567890' }), 'Ditampilkan kepada merchant saat melakukan deposit agar dapat menghubungi admin.')}${field('No. HP / Telepon Admin', input('adminPhone', { value: info.adminPhone || '', type: 'tel', length: 24, required: false, placeholder: 'Contoh: 081234567890' }))}${field('Telegram Admin', input('adminTelegram', { value: info.adminTelegram ? `@${info.adminTelegram}` : '', length: 64, required: false, placeholder: 'Contoh: @admin_jokihub' }))}${field('Email Kontak Admin (opsional)', input('adminEmail', { value: info.adminEmail || '', type: 'email', length: 120, required: false, placeholder: 'Contoh: admin@jokihub.id' }))}${checkbox('cashEnabled','Aktifkan transaksi melalui transfer bank', info.cashEnabled)}${checkbox('operationalReady','Saya telah meninjau kewajiban operasional dan kepatuhan, rekening, verifikasi identitas manual, serta prosedur rekonsiliasi.')}${notice('Transfer bank dinonaktifkan secara default. Aktifkan hanya setelah alur pembayaran, verifikasi, dan kepatuhan ditinjau.')}`, 'Simpan Pengaturan'))}`
 }
 
 function render(state) {
@@ -420,7 +470,7 @@ function render(state) {
   const { actor } = snapshot
   const staff = isStaff(actor)
   const visible = Object.keys(tabs).filter(name => {
-    if (['akun','laporan','pengaturan'].includes(name)) return actor.role === 'admin'
+    if (['akun','laporan','promo','pengaturan'].includes(name)) return actor.role === 'admin'
     if (name === 'layanan') return actor.role === 'booster'
     if (name === 'verifikasi') return actor.role !== 'assistant'
     if (name === 'referral') return !staff
@@ -439,7 +489,7 @@ function render(state) {
           : ''
     return panel(staff ? 'Semua Pesanan & Banding' : 'Pesanan Joki', `${capNote}${transactionList(orderDeals, 'pesanan', staff)}`)
   }
-  const views = { beranda: summary, dompet: wallet, pesanan: ordersView, layanan: listingView, referral: referralView, aktivitas: () => panel('Notifikasi & Riwayat Aktivitas', snapshot.alerts.length ? `<div class="transaction-list">${snapshot.alerts.map(item => `<div class="transaction-row"><span class="feature-icon">${icon(item.kind === 'message' ? 'message' : 'bell')}</span><span class="row-main"><strong>${esc(item.label)}</strong><small>${date(item.created)}</small></span></div>`).join('')}</div>` : boxEmpty('Belum ada aktivitas', 'Pemberitahuan dan perubahan akun muncul di sini.', 'bell')), profil: profile, bantuan: ticketView, akun: accountsView, laporan: financialView, pengaturan: settingsView }
+  const views = { beranda: summary, dompet: wallet, pesanan: ordersView, layanan: listingView, referral: referralView, aktivitas: () => panel('Notifikasi & Riwayat Aktivitas', snapshot.alerts.length ? `<div class="transaction-list">${snapshot.alerts.map(item => `<div class="transaction-row"><span class="feature-icon">${icon(item.kind === 'message' ? 'message' : 'bell')}</span><span class="row-main"><strong>${esc(item.label)}</strong><small>${date(item.created)}</small></span></div>`).join('')}</div>` : boxEmpty('Belum ada aktivitas', 'Pemberitahuan dan perubahan akun muncul di sini.', 'bell')), profil: profile, bantuan: ticketView, akun: accountsView, laporan: financialView, promo: promoAdminView, pengaturan: settingsView }
   views.verifikasi = verificationView
   const activeTab = visible.includes(tab) ? tab : 'beranda'
   if (activeTab === 'aktivitas' && snapshot.unreadAlerts > 0) {
@@ -464,6 +514,8 @@ function render(state) {
     ticket: async data => save(state, 'tickets', data, 'Tiket dikirim.'),
     assistant: async data => save(state, 'admin/accounts', { ...data, action: 'assistant' }, 'Akses asisten ditambahkan.'),
     settings: async data => save(state, 'admin/settings', { ...data, feeBps: Math.round(Number(data.feeBps) * 100), referralBps: Math.round(Number(data.referralBps) * 100), merchantMinDeposit: Number(data.merchantMinDeposit || 10000), roleSwitchDays: Number(data.roleSwitchDays ?? 1), cashEnabled: data.cashEnabled === 'on', operationalReady: data.operationalReady === 'on' }, 'Pengaturan disimpan.'),
+    'promo-bonus': async data => save(state, 'admin/promo', { mode: 'signup_bonus', signupBonusEnabled: data.signupBonusEnabled === 'on', signupBonusAmount: Number(data.signupBonusAmount || 0), signupBonusStartDate: data.signupBonusStartDate || '', signupBonusEndDate: data.signupBonusEndDate || '' }, 'Pengaturan bonus pendaftaran disimpan.'),
+    'promo-ad': async data => save(state, 'admin/promo', { mode: 'ad_promo', adPromoEnabled: data.adPromoEnabled === 'on', adPromoPrice: Number(data.adPromoPrice || 0), adPromoDurationHours: Number(data.adPromoDurationHours || 24) }, 'Pengaturan promosi iklan disimpan.'),
     chat: async data => save(state, `transactions/${deal.id}/chat`, data, 'Pesan terkirim.'),
   })
   const roleSelect = viewer.querySelector('form[data-form="profile"] select[name="role"]')
@@ -585,6 +637,35 @@ function listingForm(state, listingId) {
   bindForms(element, { listing: async data => save(state, 'listings', { ...data, id: listingId, price: Number(data.price), durationDays: Number(data.durationDays || 1), active: data.active === 'on' }, 'Layanan disimpan.') })
 }
 
+function promoteListingForm(state, listingId) {
+  const { actor, info, ownListings } = state.snapshot
+  const item = ownListings.find(l => l.id === listingId)
+  const adPromo = info.adPromo
+  if (!item || !adPromo?.available) return
+  const price = Number(adPromo.price || 0)
+  const isPromoted = !!item.promotedUntil && new Date(item.promotedUntil).getTime() > Date.now()
+  const enough = (actor.available || 0) >= price
+  const promoKey = crypto.randomUUID()
+  const infoHtml = `<div class="promo-summary-box">
+    <p>Layanan: <strong>${esc(item.title)}</strong></p>
+    <div class="merchant-meta">
+      <span>Biaya Promosi <strong>${rupiah(price)}</strong></span>
+      <span>Durasi <strong>${esc(formatPromoDuration(adPromo.durationHours))}</strong></span>
+      <span>Saldo Tersedia <strong class="merchant-balance">${rupiah(actor.available || 0)}</strong></span>
+    </div>
+    ${isPromoted ? `<p>Status saat ini: promosi aktif s/d <strong>${date(item.promotedUntil)}</strong>. Durasi baru akan ditambahkan setelah waktu aktif berakhir.</p>` : '<p>Setelah dibayar, iklan Anda langsung ditempatkan di urutan teratas katalog utama.</p>'}
+  </div>`
+  const body = enough
+    ? form('promote-listing', `${infoHtml}${promoNotice(`Saldo tersedia Anda akan dipotong sebesar <strong>${rupiah(price)}</strong> (sisa saldo: <strong>${rupiah(actor.available - price)}</strong>).`)}`, isPromoted ? 'Perpanjang Promosi' : 'Bayar & Promosikan')
+    : `${infoHtml}${notice(`Saldo tersedia Anda (${rupiah(actor.available || 0)}) tidak mencukupi untuk biaya promosi ${rupiah(price)}.`)}<div class="action-row"><a href="/dashboard/dompet" data-link class="btn primary">Isi Saldo di Dompet ${icon('arrow-right')}</a></div>`
+  const target = modal(isPromoted ? 'Perpanjang Promosi Iklan' : 'Promosikan Iklan', body, 'IKLAN UNGGULAN')
+  if (enough) {
+    bindForms(target, {
+      'promote-listing': async () => save(state, `listings/${encodeURIComponent(listingId)}/promote`, { key: promoKey }, 'Iklan berhasil dipromosikan di urutan teratas.'),
+    })
+  }
+}
+
 function merchantAdForm(state) {
   const { actor } = state.snapshot
   const element = modal('Kelola Iklan Merchant', form('merchant-ad', `${field('Deskripsi iklan', textarea('bio', actor.bio || '', 'Jelaskan layanan deposit dan penarikan cepat Anda.', false))}${field('Rekening penerima', input('bank', { value: actor.bank, length: 180, placeholder: 'Bank · nomor rekening · atas nama' }), 'Wajib diisi agar iklan dapat ditampilkan.')}${field('No. HP', input('phone', { value: actor.phone, type: 'tel', length: 24, placeholder: 'Contoh: 081234567890' }))}${field('WhatsApp', input('whatsapp', { value: actor.whatsapp, type: 'tel', length: 24, required: false, placeholder: 'Contoh: 081234567890' }))}${field('Telegram', input('telegram', { value: actor.telegram ? `@${actor.telegram}` : '', length: 64, required: false, placeholder: 'Contoh: @username_telegram' }))}${field('Potongan Deposit (%)', input('depositFeePct', { value: (actor.depositFeeBps || 0) / 100, type: 'number', min: 0, max: 50, step: '0.01', required: false }))}${field('Potongan Penarikan / WD (%)', input('withdrawalFeePct', { value: (actor.withdrawalFeeBps || 0) / 100, type: 'number', min: 0, max: 50, step: '0.01', required: false }))}${field('Minimal Deposit dari Pemain (Rp)', input('merchantMinDeposit', { value: actor.merchantMinDeposit || 10000, type: 'number', min: 10000, max: 100000000, step: '1' }))}${field('Minimal Penarikan / WD Pemain (Rp)', input('merchantMinWithdrawal', { value: actor.merchantMinWithdrawal || 10000, type: 'number', min: 10000, max: 100000000, step: '1' }))}${checkbox('advertised', 'Tampilkan iklan merchant di daftar deposit & penarikan', actor.advertised)}`, 'Simpan Iklan'), 'IKLAN MERCHANT')
@@ -635,6 +716,7 @@ document.addEventListener('click', async event => {
   try {
     if (action === 'dash-deposit' || action === 'dash-withdrawal') cashForm(state, action.slice(5), param)
     if (action === 'dash-listing') listingForm(state, param)
+    if (action === 'dash-listing-promote') promoteListingForm(state, param)
     if (action === 'dash-listing-show' || action === 'dash-listing-hide') {
       const show = action === 'dash-listing-show'
       await save(state, `listings/${encodeURIComponent(param)}/toggle`, { active: show }, show ? 'Iklan layanan ditampilkan.' : 'Iklan layanan disembunyikan.')

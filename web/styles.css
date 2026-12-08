@@ -127,3 +127,19 @@ dialog{background:#121a24;color:var(--ink);border:1px solid #314153;border-radiu
   .offline-banner{bottom:calc(74px + env(safe-area-inset-bottom))}
   .toast{bottom:calc(76px + env(safe-area-inset-bottom))}
 }
+.service-card.service-promoted{border-color:#3a9876;box-shadow:0 0 0 1px #56f4bd24,0 10px 26px #06181370}
+.service-card.service-promoted:hover{border-color:var(--mint)}
+.promo-badge{position:absolute;bottom:8px;left:8px;display:inline-flex;align-items:center;gap:4px;border:1px solid #f5c96888;border-radius:4px;background:linear-gradient(120deg,#2b2410e6,#16362be6);color:#ffe29a;padding:3px 7px;font:700 9px var(--mono);letter-spacing:.05em;white-space:nowrap}
+.promo-badge svg{width:11px;height:11px;color:#ffd36e}
+.status-badge.promoted{color:#ffe29a;background:#302713;border-color:#8a6a2a}
+.callout.promo-callout{border-color:#36725c;background:#122923;color:#c9f7e6}
+.callout.promo-callout svg{color:var(--mint)}
+.callout.promo-callout a{color:var(--mint);text-decoration:underline;font-weight:600}
+.signup-bonus-banner{margin:0 0 24px;border-color:#357a62;background:radial-gradient(ellipse at 0 0,#1b4739,transparent 65%),#101d1d}
+.promo-stat-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:6px;background:#101822;border:1px solid #283646;color:var(--muted);font-size:12px}
+.promo-stat-chip svg{width:14px;height:14px;color:var(--mint)}
+.date-range-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media(max-width:580px){.date-range-grid{grid-template-columns:1fr}}
+.promo-summary-box{display:grid;gap:8px;padding:12px;border:1px solid #2b483f;border-radius:9px;background:#0e171b}
+.promo-summary-box p{font-size:13px;color:var(--muted)}
+.promo-summary-box strong{color:var(--ink)}
