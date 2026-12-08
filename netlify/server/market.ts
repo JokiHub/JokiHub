@@ -30,9 +30,11 @@ export interface Account {
   withdrawalFeeBps: number
   lastAlertId: number
   advertised: boolean
+  merchantAdCreated?: boolean
   available: number
   held: number
   lastSeenAt?: string | null
+  lastActiveAt?: string | null
   roleUpdatedAt?: string | null
   merchantMinDeposit?: number
   merchantMinWithdrawal?: number
@@ -101,6 +103,10 @@ export interface MarketSettings {
 
 type Fields = Record<string, unknown>
 export const PENDING_EXPIRY_MS = 15 * 60 * 1000
+export const MAX_BUYER_ACTIVE_ORDERS = 3
+export const MAX_BOOSTER_ACTIVE_ORDERS = 5
+export const ACTIVE_ORDER_STATUSES: ReadonlyArray<Deal['status']> = ['pending', 'active', 'confirmation', 'disputed']
+export const ACCEPTED_ORDER_STATUSES: ReadonlyArray<Deal['status']> = ['active', 'confirmation', 'disputed']
 export const defaults: MarketSettings = { id: 1, feeBps: 1000, referralBps: 500, cashEnabled: false, merchantMinDeposit: 10000, roleSwitchDays: 1, bank: '', promo: 'Ajak teman, dapatkan komisi referral hingga 5%.', customAuthDomain: '', androidPackageName: 'id.jokihub.app', androidSha256: '' }
 export const dealNames = { order: 'Pesanan joki', deposit: 'Deposit', withdrawal: 'Penarikan', merchant_deposit: 'Deposit merchant', merchant_withdrawal: 'Penarikan merchant' }
 
@@ -165,10 +171,32 @@ export const staff = (actor: Actor) => actor.admin || actor.role === 'assistant'
 export const member = (actor: Actor) => !staff(actor) && (actor.role === 'user' || actor.role === 'booster')
 export const canRefer = (acc?: Pick<Account, 'role' | 'suspended'> | null) => !!acc && !acc.suspended && ['user', 'booster', 'merchant'].includes(acc.role)
 export const PRESENCE_TTL_MS = 4 * 60 * 1000
+export const INACTIVE_AD_HIDE_MS = 7 * 24 * 60 * 60 * 1000
 export function isAccountOnline(acc?: Pick<Account, 'lastSeenAt'> | null, now = Date.now()) {
   if (!acc?.lastSeenAt) return false
   const seen = new Date(acc.lastSeenAt).getTime()
   return Number.isFinite(seen) && now - seen <= PRESENCE_TTL_MS
+}
+export function isAccountInactiveTooLong(acc?: Pick<Account, 'lastActiveAt' | 'lastSeenAt' | 'createdAt'> | null, now = Date.now()) {
+  const ref = acc?.lastActiveAt || acc?.lastSeenAt || acc?.createdAt
+  if (!ref) return false
+  const ts = new Date(ref).getTime()
+  return Number.isFinite(ts) && now - ts > INACTIVE_AD_HIDE_MS
+}
+export function autoHideInactiveBoosterListings(listings: Listing[]) {
+  if (!listings.length) return
+  const sellers = [...new Set(listings.map(l => l.sellerId))]
+  void Promise.all([
+    ...listings.map(l => firestore.collection('listings').doc(l.id).update({ active: false }).catch(() => {})),
+    ...sellers.map(sId => {
+      const alertId = Date.now() * 1000 + randomInt(0, 1000)
+      return firestore.collection('activity').doc(String(alertId)).set({
+        id: alertId, accountId: sId, transactionId: null, kind: 'account',
+        label: 'Iklan layanan Anda disembunyikan otomatis karena akun tidak aktif selama 7 hari.',
+        created: new Date().toISOString(),
+      }).catch(() => {})
+    }),
+  ])
 }
 
 export async function locked<Result>(action: (tx: FirestoreTx) => Promise<Result>) {
@@ -350,6 +378,7 @@ export async function sweepExpiredPending() {
           announce(tx, [deal.requesterId, deal.partnerId, deal.operatorId], 'transaction', `${deal.title} dibatalkan otomatis (melewati batas waktu 15 menit).`, deal.id)
         }
       })
+      invalidateCatalogCache()
     } catch (error) {
       if (isFirestoreQuotaError(error) || isFirestoreSetupError(error)) {
         lastSweepAt = Date.now()
@@ -395,7 +424,21 @@ export async function createDeal(actor: Actor, data: Fields) {
       const sellerSnap = await tx.get(firestore.collection('accounts').doc(listing.sellerId))
       const seller = sellerSnap.data() as Account | undefined
       ensure(seller && seller.role === 'booster' && !seller.suspended && seller.kyc === 'approved', 'Layanan tidak tersedia.', 404)
+      ensure(!isAccountInactiveTooLong(seller), 'Layanan penjoki disembunyikan karena penjoki tidak aktif lebih dari 7 hari.', 404)
       ensure(seller.id !== actor.id, 'Tidak dapat memesan jasa sendiri.')
+
+      const [buyerTxSnap, boosterTxSnap] = await Promise.all([
+        tx.get(firestore.collection('transactions').where('requesterId', '==', actor.id)),
+        tx.get(firestore.collection('transactions').where('partnerId', '==', seller.id)),
+      ])
+      const activeBuyerOrders = buyerTxSnap.docs
+        .map(d => d.data() as Deal)
+        .filter(d => d.kind === 'order' && ACTIVE_ORDER_STATUSES.includes(d.status))
+      ensure(activeBuyerOrders.length < MAX_BUYER_ACTIVE_ORDERS, 'Anda hanya dapat memiliki maksimal 3 pesanan aktif. Selesaikan atau batalkan pesanan sebelumnya terlebih dahulu.', 409)
+      const activeBoosterOrders = boosterTxSnap.docs
+        .map(d => d.data() as Deal)
+        .filter(d => d.kind === 'order' && ACTIVE_ORDER_STATUSES.includes(d.status))
+      ensure(activeBoosterOrders.length < MAX_BOOSTER_ACTIVE_ORDERS, 'Penjoki ini sedang mencapai batas maksimal 5 pesanan aktif. Silakan pilih penjoki lain.', 409)
 
       const referrerId = current.referredBy && current.referredBy !== seller.id ? current.referredBy : null
       let eligibleReferrer: Account | undefined
@@ -439,6 +482,7 @@ export async function createDeal(actor: Actor, data: Fields) {
         const merchantSnap = await tx.get(firestore.collection('accounts').doc(id(data.merchantId)))
         const merchant = merchantSnap.data() as Account | undefined
         ensure(merchant && merchant.role === 'merchant' && merchant.advertised && merchant.kyc === 'approved' && !merchant.suspended && merchant.bank, 'Merchant tidak tersedia.', 404)
+        ensure(!isAccountInactiveTooLong(merchant), 'Iklan merchant disembunyikan karena merchant tidak aktif lebih dari 7 hari.', 404)
         const depositing = kind === 'deposit'
         const feeBps = depositing ? (merchant.depositFeeBps || 0) : (merchant.withdrawalFeeBps || 0)
         const fee = Math.floor(amount * feeBps / 10000)
@@ -482,7 +526,10 @@ export async function createDeal(actor: Actor, data: Fields) {
     tx.set(reqKeyRef, { dealId, createdAt: nowIso })
     announce(tx, [deal.requesterId, deal.partnerId], 'transaction', `${deal.title} dibuat.`, deal.id)
     if (!deal.partnerId) announce(tx, [deal.requesterId], 'admin_queue', 'Permintaan transfer merchant menunggu persetujuan admin.', deal.id)
-    return { id: deal.id }
+    return { id: deal.id, kind: deal.kind }
+  }).then(result => {
+    if ((result as { kind?: string }).kind === 'order') invalidateCatalogCache()
+    return { id: result.id }
   })
 }
 
@@ -526,11 +573,19 @@ export async function updateDeal(actor: Actor, dealId: string, data: Fields) {
         rating: integer(data.rating, 5, 1), body: text(data.body, 800, 3), createdAt: new Date().toISOString(),
       })
       announce(tx, [deal.partnerId], 'review', 'Ulasan baru diterima.', deal.id)
+      invalidateCatalogCache()
       return
     }
 
     const isSettlement = !['accept', 'finish', 'dispute'].includes(action)
     const accountMap = new Map<string, Account>()
+    if (action === 'accept' && deal.kind === 'order') {
+      const boosterSnap = await tx.get(firestore.collection('transactions').where('partnerId', '==', actor.id))
+      const acceptedOrders = boosterSnap.docs
+        .map(d => d.data() as Deal)
+        .filter(d => d.id !== deal.id && d.kind === 'order' && ACCEPTED_ORDER_STATUSES.includes(d.status))
+      ensure(acceptedOrders.length < MAX_BOOSTER_ACTIVE_ORDERS, 'Penjoki hanya dapat menerima maksimal 5 pesanan aktif secara bersamaan.', 409)
+    }
     if (isSettlement) {
       const ids = [...new Set([deal.holderId, deal.beneficiaryId, deal.referrerId].filter((x): x is string => !!x))]
       for (const aid of ids) {
@@ -579,6 +634,7 @@ export async function updateDeal(actor: Actor, dealId: string, data: Fields) {
     if (nextStatus === 'disputed') announce(tx, [deal.requesterId], deal.kind === 'order' ? 'staff_queue' : 'admin_queue', 'Banding transaksi menunggu peninjauan.', deal.id)
     if (nextStatus === 'completed' && deal.commission) announce(tx, [deal.referrerId], 'referral', 'Komisi referral masuk ke saldo Anda.')
   })
+  if (['accept', 'finish', 'dispute', 'confirm', 'cancel', 'refund', 'release'].includes(String(data.action || ''))) invalidateCatalogCache()
 }
 
 export async function sendMessage(actor: Actor, dealId: string, data: Fields) {
@@ -628,6 +684,37 @@ export async function uploadProof(actor: Actor, dealId: string, file: File, rawR
   })
 }
 
+export async function computeSellerOrderStats(sellerIds: string[]) {
+  const counts = new Map<string, { completed: number; failed: number; active: number }>()
+  const uniqueIds = [...new Set(sellerIds.filter(Boolean))]
+  for (let i = 0; i < uniqueIds.length; i += 30) {
+    const chunk = uniqueIds.slice(i, i + 30)
+    const snap = await firestore.collection('transactions').where('partnerId', 'in', chunk).get()
+    for (const doc of snap.docs) {
+      const d = doc.data() as Deal
+      if (d.kind !== 'order' || !d.partnerId) continue
+      const entry = counts.get(d.partnerId) || { completed: 0, failed: 0, active: 0 }
+      if (d.status === 'completed') entry.completed += 1
+      else if (d.status === 'cancelled' && !!d.workDeadline) entry.failed += 1
+      if (ACTIVE_ORDER_STATUSES.includes(d.status)) entry.active += 1
+      counts.set(d.partnerId, entry)
+    }
+  }
+  const result = new Map<string, { completedOrders: number; winRate: number | null; activeOrders: number; maxActiveOrders: number; slotFull: boolean }>()
+  for (const sId of uniqueIds) {
+    const entry = counts.get(sId) || { completed: 0, failed: 0, active: 0 }
+    const resolved = entry.completed + entry.failed
+    result.set(sId, {
+      completedOrders: entry.completed,
+      winRate: resolved > 0 ? Math.round((entry.completed / resolved) * 100) : null,
+      activeOrders: entry.active,
+      maxActiveOrders: MAX_BOOSTER_ACTIVE_ORDERS,
+      slotFull: entry.active >= MAX_BOOSTER_ACTIVE_ORDERS,
+    })
+  }
+  return result
+}
+
 const CATALOG_TTL_MS = 30_000
 let cachedCatalog: { data: { listings: unknown[]; promo: string }; expiresAt: number } | null = null
 export function invalidateCatalogCache() { cachedCatalog = null }
@@ -671,25 +758,45 @@ export async function catalog() {
       for (const doc of snap.docs) sellers.set(doc.id, doc.data() as Account)
     }
 
+    const inactiveStaleListings: Listing[] = []
     const visible = rawListings.filter(l => {
       const s = sellers.get(l.sellerId)
-      return s && s.role === 'booster' && !s.suspended && s.kyc === 'approved'
-    }).slice(0, 100)
-
-    const reviewStats = new Map<string, { sum: number; count: number }>()
-    for (const sId of [...new Set(visible.map(l => l.sellerId))]) {
-      const rSnap = await firestore.collection('reviews').where('sellerId', '==', sId).get()
-      if (!rSnap.empty) {
-        let sum = 0
-        for (const doc of rSnap.docs) sum += (doc.data().rating as number) || 0
-        reviewStats.set(sId, { sum, count: rSnap.size })
+      if (!s || s.role !== 'booster' || s.suspended || s.kyc !== 'approved') return false
+      if (isAccountInactiveTooLong(s)) {
+        inactiveStaleListings.push(l)
+        return false
       }
+      return true
+    }).slice(0, 100)
+    if (inactiveStaleListings.length) autoHideInactiveBoosterListings(inactiveStaleListings)
+
+    const visibleSellerIds = [...new Set(visible.map(l => l.sellerId))]
+    const getReviewStats = async () => {
+      const stats = new Map<string, { sum: number; count: number }>()
+      for (let i = 0; i < visibleSellerIds.length; i += 30) {
+        const chunk = visibleSellerIds.slice(i, i + 30)
+        const rSnap = await firestore.collection('reviews').where('sellerId', 'in', chunk).get()
+        for (const doc of rSnap.docs) {
+          const r = doc.data() as { sellerId?: string; rating?: number }
+          if (!r.sellerId) continue
+          const cur = stats.get(r.sellerId) || { sum: 0, count: 0 }
+          cur.sum += r.rating || 0
+          cur.count += 1
+          stats.set(r.sellerId, cur)
+        }
+      }
+      return stats
     }
+    const [reviewStats, orderStats] = await Promise.all([
+      getReviewStats(),
+      computeSellerOrderStats(visibleSellerIds),
+    ])
 
     const result = {
       listings: visible.map(row => {
         const seller = sellers.get(row.sellerId)!
         const stat = reviewStats.get(row.sellerId)
+        const oStat = orderStats.get(row.sellerId)
         return {
           id: row.id, game: row.game, category: row.category, title: row.title,
           description: row.description, price: row.price, durationHours: row.durationHours,
@@ -698,6 +805,11 @@ export async function catalog() {
           lastSeenAt: seller.lastSeenAt || null,
           rating: stat ? Number((stat.sum / stat.count).toFixed(1)) : undefined,
           reviews: stat?.count,
+          completedOrders: oStat?.completedOrders ?? 0,
+          winRate: oStat?.winRate ?? null,
+          activeOrders: oStat?.activeOrders ?? 0,
+          maxActiveOrders: oStat?.maxActiveOrders ?? MAX_BOOSTER_ACTIVE_ORDERS,
+          slotFull: oStat?.slotFull ?? false,
         }
       }),
       promo: config.promo,
@@ -728,6 +840,7 @@ export async function saveListing(actor: Actor, data: Fields) {
     if (!data.id) {
       const ref = firestore.collection('listings').doc(randomUUID())
       tx.set(ref, { id: ref.id, ...values, createdAt: new Date().toISOString() })
+      tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: new Date().toISOString() })
       return
     }
     const ref = firestore.collection('listings').doc(id(data.id))
@@ -735,6 +848,35 @@ export async function saveListing(actor: Actor, data: Fields) {
     const existing = snap.data() as Listing | undefined
     ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
     tx.update(ref, values)
+    tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: new Date().toISOString() })
+  })
+  invalidateCatalogCache()
+}
+
+export async function toggleListingVisibility(actor: Actor, listingId: string, active: boolean) {
+  await locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(!staff(current) && current.role === 'booster', 'Hanya penjoki yang dapat mengelola layanan.', 403)
+    const ref = firestore.collection('listings').doc(id(listingId))
+    const snap = await tx.get(ref)
+    const existing = snap.data() as Listing | undefined
+    ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
+    tx.update(ref, { active })
+    tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: new Date().toISOString() })
+  })
+  invalidateCatalogCache()
+}
+
+export async function deleteListing(actor: Actor, listingId: string) {
+  await locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(!staff(current) && current.role === 'booster', 'Hanya penjoki yang dapat mengelola layanan.', 403)
+    const ref = firestore.collection('listings').doc(id(listingId))
+    const snap = await tx.get(ref)
+    const existing = snap.data() as Listing | undefined
+    ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
+    tx.delete(ref)
+    tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: new Date().toISOString() })
   })
   invalidateCatalogCache()
 }
@@ -781,8 +923,9 @@ export async function onboard(identity: { id: string; email: string; name?: stri
       referralCode: randomBytes(5).toString('hex'), referredBy,
       bank: '', phone: '', whatsapp: '', telegram: '',
       depositFeeBps: 0, withdrawalFeeBps: 0, lastAlertId: 0,
-      advertised: false, available: 0, held: 0,
+      advertised: false, merchantAdCreated: false, available: 0, held: 0,
       lastSeenAt: new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
       provider: identity.provider || 'email',
       createdAt: new Date().toISOString(),
     }

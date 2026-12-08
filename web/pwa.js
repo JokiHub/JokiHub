@@ -59,7 +59,22 @@ function updateOfflineBanner(isOnline) {
 export function initPWA() {
   if (!swRegistered) {
     swRegistered = true
-    try { registerSW({ immediate: true }) } catch {}
+    if (import.meta.env.DEV) {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistrations().then(regs => {
+          for (const reg of regs) void reg.unregister()
+        }).catch(() => {})
+      }
+    } else {
+      const hadController = !!navigator.serviceWorker?.controller
+      let refreshing = false
+      navigator.serviceWorker?.addEventListener?.('controllerchange', () => {
+        if (!hadController || refreshing) return
+        refreshing = true
+        window.location.reload()
+      })
+      try { registerSW({ immediate: true }) } catch {}
+    }
   }
   installed = isStandalone()
   online = typeof navigator !== 'undefined' ? navigator.onLine : true

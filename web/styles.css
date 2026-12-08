@@ -49,6 +49,19 @@ dialog{background:#121a24;color:var(--ink);border:1px solid #314153;border-radiu
 .service-duration svg,.service-duration-line svg{width:13px;height:13px;color:var(--mint);flex:none}
 .service-duration-line{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
 .service-duration-line strong{color:var(--ink)}
+.service-stats,.profile-stats{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--muted)}
+.service-stats>span,.profile-stats>span{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:5px;background:#0c131c;border:1px solid #223041;white-space:nowrap}
+.service-stats svg,.profile-stats svg{width:12px;height:12px;color:var(--mint);flex:none}
+.service-stats strong,.profile-stats strong{color:var(--ink);font-weight:700}
+.service-stats.modal-stats{margin-top:0}
+.service-stats>span.slot-stat-full,.profile-stats>span.slot-stat-full{border-color:#7d4450;background:#2b1920;color:#ffc4ce}
+.service-stats>span.slot-stat-full svg,.profile-stats>span.slot-stat-full svg,.service-stats>span.slot-stat-full strong,.profile-stats>span.slot-stat-full strong{color:#ffc4ce}
+.slot-full-label{position:absolute;top:8px;right:8px;border:1px solid #7d4450;border-radius:4px;background:#2b1920e6;color:#ffc4ce;padding:3px 6px;font:600 9px var(--mono);white-space:nowrap}
+.service-card.service-full{opacity:.86}
+.filter-actions{display:flex;align-items:center;gap:8px;flex:none}
+.slot-pill{display:inline-flex;align-items:center;gap:5px}
+.slot-pill svg{width:13px;height:13px}
+@media(max-width:680px){.filters{flex-wrap:wrap}.filter-actions{width:100%;justify-content:space-between}}
 .deadline-badge{display:inline-flex;align-items:center;gap:4px;font:600 11px var(--mono);color:#8ff5cd;background:#16392e;border:1px solid #3b695b;padding:2px 6px;border-radius:5px;white-space:nowrap}
 .deadline-badge.overdue{color:#ffbfc9;background:#37222c;border-color:#674050}
 .presence-badge{display:inline-flex;align-items:center;gap:5px;font:600 10px var(--mono);padding:2px 6px;border-radius:5px;white-space:nowrap;flex:none;letter-spacing:.03em}
@@ -65,8 +78,16 @@ dialog{background:#121a24;color:var(--ink);border:1px solid #314153;border-radiu
 .merchant-card-head{display:flex;align-items:start;justify-content:space-between;gap:10px}
 .merchant-card-head strong{font-size:15px;display:block;color:var(--ink)}
 .merchant-card-head p,.merchant-selected-info p{font-size:12px;color:var(--muted);margin-top:2px}
+.merchant-saldo-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:7px;background:#122520;border:1px solid #2b5a4b}
+.merchant-saldo-bar span{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#b2e8d4;font-weight:500}
+.merchant-saldo-bar svg{width:14px;height:14px;color:var(--mint);flex:none}
+.merchant-saldo-bar strong{font:800 18px/1 var(--display);color:var(--mint);letter-spacing:.02em}
 .merchant-meta{display:flex;flex-wrap:wrap;gap:8px 14px;font-size:12px;color:var(--low)}
 .merchant-meta strong{color:var(--ink);display:block;font-size:13px}
+.merchant-meta strong.merchant-balance{color:var(--mint)}
+.listing-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+@media(max-width:680px){.listing-row{flex-wrap:wrap}.listing-actions{width:100%;justify-content:flex-end}}
+.rate-preview.warn{border-color:#7d4450;background:#2b1920;color:#ffc4ce}
 .merchant-card .contact-chips,.merchant-selected-info .contact-chips{margin-top:2px}
 .merchant-role-fields[hidden]{display:none}
 .referral-lookup{min-height:0;margin-top:2px}

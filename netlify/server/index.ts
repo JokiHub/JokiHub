@@ -1,14 +1,16 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 export interface Config { path: string }
 export interface Context { deploy?: { context?: string } }
 import { adminAuth, bucket, firestore } from '../../db/index'
 import {
-  type Account, type Actor, Problem, announce, canRefer, catalog, configuration, createDeal,
-  dealActions, dealExpiresAt, ensure, fresh, getDeal, id, integer, invalidateCatalogCache,
-  invalidateConfigCache, isAccountOnline, isFirestoreQuotaError, isFirestoreSetupError,
-  isMissingIndexError, locked, onboard, payerFor, saveListing, sendMessage, slugify, staff,
-  sweepExpiredPending, text, uidPattern, updateDeal, uploadProof, type Deal, type Listing,
+  type Account, ACTIVE_ORDER_STATUSES, type Actor, MAX_BOOSTER_ACTIVE_ORDERS, Problem,
+  announce, autoHideInactiveBoosterListings, canRefer, catalog, computeSellerOrderStats,
+  configuration, createDeal, dealActions, dealExpiresAt, deleteListing, ensure, fresh, getDeal,
+  id, integer, invalidateCatalogCache, invalidateConfigCache, isAccountInactiveTooLong,
+  isAccountOnline, isFirestoreQuotaError, isFirestoreSetupError, isMissingIndexError, locked,
+  onboard, payerFor, saveListing, sendMessage, slugify, staff, sweepExpiredPending, text,
+  toggleListingVisibility, uidPattern, updateDeal, uploadProof, type Deal, type Listing,
 } from './market'
 import { identityPreview, reviewIdentity, uploadIdentity, verificationQueue, viewIdentity } from './verification'
 
@@ -268,17 +270,38 @@ async function dashboard(actor: Actor) {
     }
   }
   const getMerchants = async () => {
+    let rows: Account[]
     try {
       const snap = await firestore.collection('accounts').where('role', '==', 'merchant').where('advertised', '==', true).where('kyc', '==', 'approved').where('suspended', '==', false).limit(100).get()
-      return snap.docs.map(d => d.data() as Account)
+      rows = snap.docs.map(d => d.data() as Account)
     } catch (error) {
       if (!isMissingIndexError(error)) throw error
       const snap = await firestore.collection('accounts').where('role', '==', 'merchant').get()
-      return snap.docs
+      rows = snap.docs
         .map(d => d.data() as Account)
         .filter(m => m.advertised && m.kyc === 'approved' && !m.suspended)
         .slice(0, 100)
     }
+    const stale: Account[] = []
+    const active = rows.filter(m => {
+      if (isAccountInactiveTooLong(m)) {
+        stale.push(m)
+        return false
+      }
+      return true
+    })
+    if (stale.length) {
+      void Promise.all(stale.map(async m => {
+        await firestore.collection('accounts').doc(m.id).update({ advertised: false }).catch(() => {})
+        const alertId = Date.now() * 1000 + randomInt(0, 1000)
+        await firestore.collection('activity').doc(String(alertId)).set({
+          id: alertId, accountId: m.id, transactionId: null, kind: 'account',
+          label: 'Iklan merchant Anda disembunyikan otomatis karena akun tidak aktif selama 7 hari.',
+          created: new Date().toISOString(),
+        }).catch(() => {})
+      }))
+    }
+    return active
   }
   const getInvitedUsers = async () => {
     const snap = await firestore.collection('accounts').where('referredBy', '==', actor.id).get()
@@ -325,15 +348,18 @@ async function dashboard(actor: Actor) {
   const nowMs = Date.now()
   const nowIso = new Date(nowMs).toISOString()
   const lastSeenMs = currentAccount.lastSeenAt ? new Date(currentAccount.lastSeenAt).getTime() : 0
-  if (!lastSeenMs || nowMs - lastSeenMs > PRESENCE_WRITE_THROTTLE_MS) {
+  const lastActiveMs = currentAccount.lastActiveAt ? new Date(currentAccount.lastActiveAt).getTime() : 0
+  if (!lastSeenMs || nowMs - lastSeenMs > PRESENCE_WRITE_THROTTLE_MS || !lastActiveMs || nowMs - lastActiveMs > PRESENCE_WRITE_THROTTLE_MS) {
     currentAccount.lastSeenAt = nowIso
+    currentAccount.lastActiveAt = nowIso
     lastPresenceWrite.set(actor.id, nowMs)
-    void firestore.collection('accounts').doc(actor.id).update({ lastSeenAt: nowIso }).catch(() => {})
+    void firestore.collection('accounts').doc(actor.id).update({ lastSeenAt: nowIso, lastActiveAt: nowIso }).catch(() => {})
   }
   const merchantList = merchantAccounts.map(m => ({
     id: m.id,
     name: m.name,
     bio: m.bio,
+    available: m.available || 0,
     depositFeeBps: m.depositFeeBps,
     withdrawalFeeBps: m.withdrawalFeeBps,
     merchantMinDeposit: m.merchantMinDeposit || 10000,
@@ -370,6 +396,8 @@ async function dashboard(actor: Actor) {
   }
 
   const lastAlertId = currentAccount.lastAlertId ?? 0
+  const activeBuyerOrders = deals.filter(d => d.kind === 'order' && d.requesterId === actor.id && ACTIVE_ORDER_STATUSES.includes(d.status)).length
+  const activeBoosterOrders = deals.filter(d => d.kind === 'order' && d.partnerId === actor.id && ACTIVE_ORDER_STATUSES.includes(d.status)).length
   const result = {
     actor: {
       id: actor.id, name: currentAccount.name, slug: currentAccount.slug, role: actor.admin ? 'admin' : currentAccount.role,
@@ -380,9 +408,13 @@ async function dashboard(actor: Actor) {
       merchantMinDeposit: currentAccount.merchantMinDeposit || 10000,
       merchantMinWithdrawal: currentAccount.merchantMinWithdrawal || 10000,
       lastAlertId, advertised: currentAccount.advertised,
+      merchantAdCreated: currentAccount.merchantAdCreated ?? (currentAccount.advertised || !!currentAccount.bio?.trim()),
       online: isAccountOnline(currentAccount),
       lastSeenAt: currentAccount.lastSeenAt || null,
+      lastActiveAt: currentAccount.lastActiveAt || null,
       roleUpdatedAt: currentAccount.roleUpdatedAt || null,
+      activeBuyerOrders,
+      activeBoosterOrders,
     },
     verification: { hasDocument: !!currentAccount.kycDocument, reason: currentAccount.kycRejection || null, requests: verificationRequests },
     info: { feeBps: info.feeBps, referralBps: info.referralBps, cashEnabled: info.cashEnabled, merchantMinDeposit: info.merchantMinDeposit || 10000, roleSwitchDays: info.roleSwitchDays ?? 1, bank: actor.admin ? info.bank : undefined, promo: info.promo, customAuthDomain: info.customAuthDomain || '', androidPackageName: actor.admin ? (info.androidPackageName || 'id.jokihub.app') : undefined, androidSha256: actor.admin ? (info.androidSha256 || '') : undefined },
@@ -538,16 +570,77 @@ async function profile(actor: Actor, data: Record<string, unknown>) {
       tx.update(listingRef, { active: false })
     }
     const roleUpdatedAt = roleChanged ? new Date().toISOString() : (current.roleUpdatedAt || null)
+    const nowIso = new Date().toISOString()
+    const bio = text(data.bio, 1100)
+    const merchantAdCreated = role === 'merchant' ? (advertised || !!current.merchantAdCreated || !!bio.trim()) : false
     tx.update(firestore.collection('accounts').doc(actor.id), {
-      name, slug, role, roleUpdatedAt, bio: text(data.bio, 1100),
+      name, slug, role, roleUpdatedAt, bio,
       bank: role === 'merchant' ? bank : '', phone, whatsapp, telegram,
       depositFeeBps, withdrawalFeeBps, merchantMinDeposit, merchantMinWithdrawal, advertised,
+      merchantAdCreated,
+      lastActiveAt: nowIso,
     })
     const roleLabels: Record<string, string> = { user: 'Pemain', booster: 'Penjoki', merchant: 'Merchant' }
     announce(tx, [actor.id], 'account', roleChanged ? `Peran akun diubah menjadi ${roleLabels[role] || role}.` : 'Profil akun diperbarui.')
   })
   invalidateCatalogCache()
   topReferrersCache = null
+}
+
+async function merchantAdAction(actor: Actor, data: Record<string, unknown>) {
+  const action = text(data.action, 20, 2)
+  ensure(['show', 'hide', 'delete', 'save'].includes(action), 'Aksi iklan merchant tidak valid.')
+  await locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(!staff(current) && current.role === 'merchant', 'Hanya merchant yang dapat mengelola iklan merchant.', 403)
+    const nowIso = new Date().toISOString()
+    const ref = firestore.collection('accounts').doc(actor.id)
+
+    if (action === 'show') {
+      ensure(current.kyc === 'approved' && (current.bank || '').length >= 8 && /^\+?[\d -]{8,23}$/.test(current.phone || ''), 'Verifikasi identitas dan lengkapi rekening bank serta nomor HP di Profil sebelum menampilkan iklan.')
+      tx.update(ref, { advertised: true, merchantAdCreated: true, lastActiveAt: nowIso })
+      announce(tx, [actor.id], 'account', 'Iklan merchant sekarang ditampilkan.')
+      return
+    }
+    if (action === 'hide') {
+      tx.update(ref, { advertised: false, merchantAdCreated: true, lastActiveAt: nowIso })
+      announce(tx, [actor.id], 'account', 'Iklan merchant disembunyikan.')
+      return
+    }
+    if (action === 'delete') {
+      tx.update(ref, {
+        advertised: false,
+        merchantAdCreated: false,
+        bio: '',
+        depositFeeBps: 0,
+        withdrawalFeeBps: 0,
+        merchantMinDeposit: 10000,
+        merchantMinWithdrawal: 10000,
+        lastActiveAt: nowIso,
+      })
+      announce(tx, [actor.id], 'account', 'Iklan merchant dihapus.')
+      return
+    }
+    const bio = text(data.bio, 1100)
+    const bank = text(data.bank, 180)
+    const phone = text(data.phone, 24)
+    const whatsapp = text(data.whatsapp, 24)
+    const telegram = normalizeTelegram(data.telegram)
+    if (phone) ensure(/^\+?[\d -]{8,23}$/.test(phone), 'Nomor HP tidak valid.')
+    if (whatsapp) ensure(/^\+?[\d -]{8,23}$/.test(whatsapp), 'Nomor WhatsApp tidak valid.')
+    const depositFeeBps = integer(data.depositFeeBps ?? 0, 5000, 0)
+    const withdrawalFeeBps = integer(data.withdrawalFeeBps ?? 0, 5000, 0)
+    const merchantMinDeposit = integer(data.merchantMinDeposit ?? 10000, 100_000_000, 10000)
+    const merchantMinWithdrawal = integer(data.merchantMinWithdrawal ?? 10000, 100_000_000, 10000)
+    const advertised = data.advertised === true
+    if (advertised) ensure(current.kyc === 'approved' && bank.length >= 8 && /^\+?[\d -]{8,23}$/.test(phone), 'Verifikasi identitas dan isi informasi bank serta nomor HP sebelum menampilkan iklan.')
+    tx.update(ref, {
+      bio, bank, phone, whatsapp, telegram,
+      depositFeeBps, withdrawalFeeBps, merchantMinDeposit, merchantMinWithdrawal,
+      advertised, merchantAdCreated: true, lastActiveAt: nowIso,
+    })
+    announce(tx, [actor.id], 'account', advertised ? 'Iklan merchant disimpan dan ditampilkan.' : 'Iklan merchant disimpan.')
+  })
 }
 
 async function updatePresence(actor: Actor, data: Record<string, unknown>) {
@@ -558,8 +651,9 @@ async function updatePresence(actor: Actor, data: Record<string, unknown>) {
     const last = lastPresenceWrite.get(actor.id) || 0
     if (now - last < PRESENCE_WRITE_THROTTLE_MS) return
   }
+  const nowIso = new Date(now).toISOString()
   const patch = status === 'ping'
-    ? { lastSeenAt: new Date(now).toISOString() }
+    ? { lastSeenAt: nowIso, lastActiveAt: nowIso }
     : { lastSeenAt: '' }
   try {
     await firestore.collection('accounts').doc(actor.id).update(patch)
@@ -814,7 +908,7 @@ async function tiktokCallback(request: Request, url: URL) {
   })
 }
 
-const dashboardPaths = ['dashboard', 'transactions', 'profile', 'presence', 'listings', 'verification', 'events', 'notifications', 'tickets', 'admin']
+const dashboardPaths = ['dashboard', 'transactions', 'profile', 'presence', 'listings', 'merchant-ad', 'verification', 'events', 'notifications', 'tickets', 'admin']
 
 export default async function handler(request: Request, context: Context) {
   const url = new URL(request.url)
@@ -918,13 +1012,49 @@ export default async function handler(request: Request, context: Context) {
             .slice(0, 100)
         }
       }
-      const [listingRows, ratingRows] = await Promise.all([getSellerListings(), getSellerReviews()])
+      const [listingRows, ratingRows, orderStats] = await Promise.all([
+        getSellerListings(),
+        getSellerReviews(),
+        computeSellerOrderStats([seller.id]),
+      ])
+      const sellerInactive = isAccountInactiveTooLong(seller)
+      if (sellerInactive && listingRows.length) autoHideInactiveBoosterListings(listingRows)
+      const activeListingRows = sellerInactive ? [] : listingRows
       const sellerOnline = isAccountOnline(seller)
-      const services = listingRows.map(l => ({
-        id: l.id, game: l.game, category: l.category, title: l.title, description: l.description, price: l.price, durationHours: l.durationHours, seller: seller.name, slug: seller.slug, online: sellerOnline, lastSeenAt: seller.lastSeenAt || null,
+      const sellerStats = orderStats.get(seller.id) || {
+        completedOrders: 0,
+        winRate: null,
+        activeOrders: 0,
+        maxActiveOrders: MAX_BOOSTER_ACTIVE_ORDERS,
+        slotFull: false,
+      }
+      const reviewCount = ratingRows.length
+      const avgRating = reviewCount
+        ? Number((ratingRows.reduce((sum, r) => sum + ((r.rating as number) || 0), 0) / reviewCount).toFixed(1))
+        : undefined
+      const services = activeListingRows.map(l => ({
+        id: l.id, game: l.game, category: l.category, title: l.title, description: l.description,
+        price: l.price, durationHours: l.durationHours, seller: seller.name, slug: seller.slug,
+        online: sellerOnline, lastSeenAt: seller.lastSeenAt || null,
+        rating: avgRating, reviews: reviewCount || undefined,
+        completedOrders: sellerStats.completedOrders,
+        winRate: sellerStats.winRate,
+        activeOrders: sellerStats.activeOrders,
+        maxActiveOrders: sellerStats.maxActiveOrders,
+        slotFull: sellerStats.slotFull,
       }))
       const ratings = ratingRows.map(r => ({ rating: r.rating, body: r.body, created: r.createdAt }))
-      return json({ name: seller.name, slug: seller.slug, bio: seller.bio, phone: seller.phone, whatsapp: seller.whatsapp, telegram: seller.telegram, online: sellerOnline, lastSeenAt: seller.lastSeenAt || null, listings: services, reviews: ratings })
+      return json({
+        name: seller.name, slug: seller.slug, bio: seller.bio,
+        phone: seller.phone, whatsapp: seller.whatsapp, telegram: seller.telegram,
+        online: sellerOnline, lastSeenAt: seller.lastSeenAt || null,
+        completedOrders: sellerStats.completedOrders,
+        winRate: sellerStats.winRate,
+        activeOrders: sellerStats.activeOrders,
+        maxActiveOrders: sellerStats.maxActiveOrders,
+        slotFull: sellerStats.slotFull,
+        listings: services, reviews: ratings,
+      })
     }
 
     ensure(dashboardPaths.includes(route) && !extra, 'Halaman tidak ditemukan.', 404)
@@ -1000,6 +1130,9 @@ export default async function handler(request: Request, context: Context) {
     else if (route === 'presence' && !param) await updatePresence(actor, data)
     else if (route === 'notifications' && param === 'read') await markNotificationsRead(actor, data)
     else if (route === 'listings' && !param) await saveListing(actor, data)
+    else if (route === 'listings' && param && extension === 'toggle') await toggleListingVisibility(actor, param, data.active === true)
+    else if (route === 'listings' && param && extension === 'delete') await deleteListing(actor, param)
+    else if (route === 'merchant-ad' && !param) await merchantAdAction(actor, data)
     else if (route === 'tickets' && !extension) await ticketAction(actor, data, param)
     else if (route === 'admin' && param === 'accounts') await moderation(actor, data)
     else if (route === 'admin' && param === 'settings') await storeSettings(actor, data)

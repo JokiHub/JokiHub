@@ -156,8 +156,15 @@ app.all('/api/*splat', async (req, res) => {
 async function start() {
   if (isProd) {
     const distDir = path.resolve(process.cwd(), 'dist')
-    app.use(express.static(distDir))
+    app.use(express.static(distDir, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+          res.setHeader('Cache-Control', 'no-cache')
+        }
+      },
+    }))
     app.get('*splat', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache')
       res.sendFile(path.join(distDir, 'index.html'))
     })
   } else {

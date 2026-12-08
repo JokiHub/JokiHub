@@ -7,7 +7,7 @@ import './styles.css'
 const root = document.querySelector('#app')
 const dialog = document.querySelector('#modal')
 const navRole = { admin: 'Admin', assistant: 'Asisten', merchant: 'Merchant', booster: 'Penjoki', user: 'Pemain' }
-const model = { listings: samples, game: 'all', category: 'all', search: '', sort: 'new', user: null, actor: null, actorId: null, promo: '', showAll: false, mobile: false, ready: false, alerts: [], unreadAlerts: 0 }
+const model = { listings: samples, game: 'all', category: 'all', onlyAvailable: true, search: '', sort: 'new', user: null, actor: null, actorId: null, promo: '', showAll: false, mobile: false, ready: false, alerts: [], unreadAlerts: 0 }
 function extractReferralCode(raw) {
   const trimmed = String(raw || '').trim()
   if (!trimmed) return ''
@@ -169,7 +169,12 @@ function shell() {
 
 function serviceCard(service) {
   const game = games.find(item => item.id === service.game) || games[0]
-  return `<article class="service-card" style="--game-color:${game.color}"><button class="service-art" data-action="service:${esc(service.id)}" aria-label="Lihat ${esc(service.title)}">${picture(game.image, 576, 'loading="lazy"')}<span class="service-pill">${esc(service.category)}</span>${service.sample ? '<span class="sample-label">CONTOH</span>' : ''}</button><div class="service-info"><div class="service-meta-row"><span class="service-game">${esc(game.name)}</span><span class="service-duration">${icon('clock')} ${esc(formatDuration(service.durationHours || 24))}</span></div><button class="service-title" data-action="service:${esc(service.id)}">${esc(service.title)}</button><div class="seller-line"><span class="mini-avatar">${icon(game.emblem)}</span>${service.slug ? `<a href="/joki/${esc(service.slug)}" data-link>${esc(service.seller)}</a>` : `<span>${esc(service.seller)}</span>`}${!service.sample ? '<span class="verified-mark" title="Identitas terverifikasi">' + icon('shield') + '</span>' : ''}${service.rating ? `<span class="rating">${icon('star')}${esc(service.rating)} (${esc(service.reviews)})</span>` : ''}${!service.sample ? presenceBadge(!!service.online) : ''}</div><div class="service-price"><div><span>Mulai dari</span><strong>${rupiah(service.price)}</strong></div><button class="icon-btn" data-action="service:${esc(service.id)}" aria-label="Lihat layanan">${icon('arrow-up-right')}</button></div></div></article>`
+  const completed = Number(service.completedOrders || 0)
+  const wrText = service.winRate != null ? `${esc(service.winRate)}%` : 'Baru'
+  const activeCount = Number(service.activeOrders || 0)
+  const maxActive = Number(service.maxActiveOrders || 5)
+  const full = !!service.slotFull || activeCount >= maxActive
+  return `<article class="service-card ${full ? 'service-full' : ''}" style="--game-color:${game.color}"><button class="service-art" data-action="service:${esc(service.id)}" aria-label="Lihat ${esc(service.title)}">${picture(game.image, 576, 'loading="lazy"')}<span class="service-pill">${esc(service.category)}</span>${full ? `<span class="slot-full-label">SLOT PENUH (${esc(maxActive)}/${esc(maxActive)})</span>` : ''}${service.sample ? '<span class="sample-label">CONTOH</span>' : ''}</button><div class="service-info"><div class="service-meta-row"><span class="service-game">${esc(game.name)}</span><span class="service-duration">${icon('clock')} ${esc(formatDuration(service.durationHours || 24))}</span></div><button class="service-title" data-action="service:${esc(service.id)}">${esc(service.title)}</button><div class="seller-line"><span class="mini-avatar">${icon(game.emblem)}</span>${service.slug ? `<a href="/joki/${esc(service.slug)}" data-link>${esc(service.seller)}</a>` : `<span>${esc(service.seller)}</span>`}${!service.sample ? '<span class="verified-mark" title="Identitas terverifikasi">' + icon('shield') + '</span>' : ''}${service.rating ? `<span class="rating">${icon('star')}${esc(service.rating)} (${esc(service.reviews)})</span>` : ''}${!service.sample ? presenceBadge(!!service.online) : ''}</div><div class="service-stats"><span>${icon('check')} <strong>${esc(completed)}</strong> selesai</span><span>${icon('trophy')} WR <strong>${wrText}</strong></span><span class="${full ? 'slot-stat-full' : ''}">${icon('users')} <strong>${esc(activeCount)}/${esc(maxActive)}</strong> aktif</span></div><div class="service-price"><div><span>Mulai dari</span><strong>${rupiah(service.price)}</strong></div><button class="icon-btn" data-action="service:${esc(service.id)}" aria-label="Lihat layanan">${icon('arrow-up-right')}</button></div></div></article>`
 }
 
 function gameCard(game, index) {
@@ -180,7 +185,11 @@ function listingRows() {
   const query = model.search.trim().toLowerCase()
   const filtered = model.listings.filter(service => {
     const game = games.find(item => item.id === service.game)
-    return (model.game === 'all' || model.game === service.game) && (model.category === 'all' || model.category === service.category) && (!query || [service.title, service.seller, service.category, game?.name, game?.short].some(value => value?.toLowerCase().includes(query)))
+    const full = !!service.slotFull || Number(service.activeOrders || 0) >= Number(service.maxActiveOrders || 5)
+    return (model.game === 'all' || model.game === service.game)
+      && (model.category === 'all' || model.category === service.category)
+      && (!model.onlyAvailable || service.sample || !full)
+      && (!query || [service.title, service.seller, service.category, game?.name, game?.short].some(value => value?.toLowerCase().includes(query)))
   })
   if (model.sort === 'low') filtered.sort((left, right) => left.price - right.price)
   if (model.sort === 'high') filtered.sort((left, right) => right.price - left.price)
@@ -193,8 +202,21 @@ function renderListings() {
   if (!results) return
   const rows = listingRows()
   const note = document.querySelector('#results-note')
-  note.textContent = model.search || model.game !== 'all' || model.category !== 'all' ? `${rows.length} layanan ditemukan` : model.listings[0]?.sample ? 'Contoh layanan untuk menjelajahi marketplace.' : 'Pilih layanan yang cocok dengan target bermainmu.'
-  results.innerHTML = rows.length ? rows.slice(0, model.showAll ? 100 : 8).map(serviceCard).join('') : boxEmpty('Layanan belum ditemukan', 'Coba kata kunci lain atau atur ulang filter.', 'search')
+  const hasFilter = model.search || model.game !== 'all' || model.category !== 'all'
+  note.textContent = hasFilter
+    ? `${rows.length} layanan ditemukan${model.onlyAvailable ? ' (hanya penjoki dengan slot tersedia)' : ''}`
+    : model.listings[0]?.sample
+      ? 'Contoh layanan untuk menjelajahi marketplace.'
+      : model.onlyAvailable
+        ? 'Menampilkan penjoki dengan slot pesanan aktif tersedia (maks. 5 pesanan aktif).'
+        : 'Pilih layanan yang cocok dengan target bermainmu.'
+  results.innerHTML = rows.length
+    ? rows.slice(0, model.showAll ? 100 : 8).map(serviceCard).join('')
+    : boxEmpty(
+        model.onlyAvailable ? 'Belum ada penjoki dengan slot tersedia' : 'Layanan belum ditemukan',
+        model.onlyAvailable ? 'Penjoki yang aktif saat ini sudah mencapai batas maksimal 5 pesanan aktif, atau coba ubah filter.' : 'Coba kata kunci lain atau atur ulang filter.',
+        'search',
+      )
   document.querySelector('#all-listings').hidden = rows.length <= 8
 }
 
@@ -207,7 +229,7 @@ function browse() {
     </section>
     <div class="trust-strip"><div><span class="feature-icon">${icon('shield')}</span><span><strong>Perlindungan Escrow</strong><small>Saldo ditahan hingga order selesai</small></span></div><div><span class="feature-icon">${icon('swords')}</span><span><strong>Penjoki Terverifikasi</strong><small>Identitas penjoki diperiksa</small></span></div><div><span class="feature-icon">${icon('message')}</span><span><strong>Chat Langsung</strong><small>Koordinasi dalam satu dashboard</small></span></div></div>
     <section id="games" class="market-section"><div class="section-head"><div><div class="eyebrow">// PILIH ARENA</div><h2>Game Populer<span>.</span></h2></div><button class="link-btn" data-action="game:all">Semua Game ${icon('arrow-right')}</button></div><div class="game-grid" id="game-grid">${games.map(gameCard).join('')}</div></section>
-    <section id="market" class="market-section"><div class="section-head"><div><div class="eyebrow">// TEMUKAN BOOSTER</div><h2>Layanan Joki<span>.</span></h2><p id="results-note" aria-live="polite"></p></div><button class="link-btn" id="all-listings" data-action="all-listings" hidden>Lihat Semua ${icon('arrow-right')}</button></div><div class="filters"><div class="pills">${[['all','Semua Layanan'], ...categories.map(category => [category, category])].map(([value, label]) => `<button class="pill ${model.category === value ? 'active' : ''}" data-action="category:${value}" aria-pressed="${model.category === value}">${label}</button>`).join('')}</div><label class="sort-control">${icon('filters')}<select id="sort" aria-label="Urutkan layanan"><option value="new">Terbaru</option><option value="low">Harga terendah</option><option value="high">Harga tertinggi</option><option value="rating">Rating</option></select></label></div><div class="service-grid" id="results"></div></section>
+    <section id="market" class="market-section"><div class="section-head"><div><div class="eyebrow">// TEMUKAN BOOSTER</div><h2>Layanan Joki<span>.</span></h2><p id="results-note" aria-live="polite"></p></div><button class="link-btn" id="all-listings" data-action="all-listings" hidden>Lihat Semua ${icon('arrow-right')}</button></div><div class="filters"><div class="pills">${[['all','Semua Layanan'], ...categories.map(category => [category, category])].map(([value, label]) => `<button class="pill ${model.category === value ? 'active' : ''}" data-action="category:${value}" aria-pressed="${model.category === value}">${label}</button>`).join('')}</div><div class="filter-actions"><button type="button" class="pill slot-pill ${model.onlyAvailable ? 'active' : ''}" data-action="toggle-available" aria-pressed="${model.onlyAvailable}" title="Sembunyikan penjoki yang sudah menangani 5 pesanan aktif">${icon('users')} Slot Tersedia (&lt; 5)</button><label class="sort-control">${icon('filters')}<select id="sort" aria-label="Urutkan layanan"><option value="new">Terbaru</option><option value="low">Harga terendah</option><option value="high">Harga tertinggi</option><option value="rating">Rating</option></select></label></div></div><div class="service-grid" id="results"></div></section>
     <section class="promo-banner"><div class="feature-icon">${icon('gift')}</div><div><div class="eyebrow">// PROGRAM REFERRAL</div><h2>Main bareng, cuan bareng.</h2><p id="promo-copy">${esc(model.promo || 'Ajak teman, dapatkan komisi referral hingga 5%.')}</p></div>${button('Lihat Referral', 'referral', 'glass', 'arrow-up-right')}</section>
     <footer class="page-footer"><strong>JOKIHUB<span>.</span></strong><span>Marketplace joki game Indonesia</span><button class="link-btn" data-action="support">Bantuan ${icon('arrow-up-right')}</button></footer>
   </div>`
@@ -240,7 +262,8 @@ async function publicProfile(path, sequence) {
     if (sequence !== collection) return
     document.title = `${profile.name} — JokiHub`
     model.listings = [...model.listings.filter(item => !profile.listings.some(service => service.id === item.id)), ...profile.listings]
-    document.querySelector('#content').innerHTML = `<div class="page-wrap"><button class="link-btn" data-action="home">${icon('chevron-left')} Kembali ke marketplace</button><div class="profile-hero"><div class="big-avatar">${icon('swords')}</div><div><div class="eyebrow profile-eyebrow">PENJOKI TERVERIFIKASI ${presenceBadge(!!profile.online)}</div><h1>${esc(profile.name)}</h1><p>${esc(profile.bio || 'Profil penjoki JokiHub.')}</p>${contactLinks(profile)}</div></div><div class="section-head"><h2>Layanan<span>.</span></h2></div><div class="service-grid">${profile.listings.map(serviceCard).join('') || boxEmpty('Belum ada layanan', 'Penjoki ini belum memublikasikan jasa.')}</div><div class="section-head market-section"><h2>Ulasan<span>.</span></h2></div><div class="dash-stack">${profile.reviews.map(review => `<article class="dash-panel"><b class="rating">${icon('star')} ${esc(review.rating)} / 5</b><p>${esc(review.body)}</p></article>`).join('') || boxEmpty('Belum ada ulasan', 'Ulasan dibuat setelah pesanan selesai.', 'star')}</div></div>`
+    const profileStats = `<div class="profile-stats"><span>${icon('check')} <strong>${esc(profile.completedOrders ?? 0)}</strong> pesanan selesai</span><span>${icon('trophy')} Win Rate <strong>${profile.winRate != null ? `${esc(profile.winRate)}%` : 'Baru'}</strong></span><span class="${profile.slotFull ? 'slot-stat-full' : ''}">${icon('users')} <strong>${esc(profile.activeOrders ?? 0)}/${esc(profile.maxActiveOrders ?? 5)}</strong> pesanan aktif</span></div>`
+    document.querySelector('#content').innerHTML = `<div class="page-wrap"><button class="link-btn" data-action="home">${icon('chevron-left')} Kembali ke marketplace</button><div class="profile-hero"><div class="big-avatar">${icon('swords')}</div><div><div class="eyebrow profile-eyebrow">PENJOKI TERVERIFIKASI ${presenceBadge(!!profile.online)}</div><h1>${esc(profile.name)}</h1><p>${esc(profile.bio || 'Profil penjoki JokiHub.')}</p>${profileStats}${contactLinks(profile)}</div></div><div class="section-head"><h2>Layanan<span>.</span></h2></div><div class="service-grid">${profile.listings.map(serviceCard).join('') || boxEmpty('Belum ada layanan', 'Penjoki ini belum memublikasikan jasa.')}</div><div class="section-head market-section"><h2>Ulasan<span>.</span></h2></div><div class="dash-stack">${profile.reviews.map(review => `<article class="dash-panel"><b class="rating">${icon('star')} ${esc(review.rating)} / 5</b><p>${esc(review.body)}</p></article>`).join('') || boxEmpty('Belum ada ulasan', 'Ulasan dibuat setelah pesanan selesai.', 'star')}</div></div>`
   } catch (error) {
     if (sequence === collection) document.querySelector('#content').innerHTML = `<div class="page-wrap">${boxEmpty('Profil belum tersedia', error.message, 'user')}${button('Ke Marketplace', 'home', 'primary')}</div>`
   }
@@ -295,19 +318,34 @@ function showService(serviceId) {
   const service = model.listings.find(item => item.id === serviceId)
   if (!service) return
   const game = games.find(item => item.id === service.game) || games[0]
-  const details = `<div class="dialog-art">${picture(game.image, 760)}</div><div class="eyebrow">${esc(game.name)} / ${esc(service.category)}</div><p>${esc(service.description)}</p><div class="service-duration-line">${icon('clock')} Estimasi pengerjaan: <strong>${esc(formatDuration(service.durationHours || 24))}</strong></div><div class="price-line"><span class="seller-status-inline">${service.slug ? `<a href="/joki/${esc(service.slug)}" data-link>${esc(service.seller)} ${icon('external')}</a>` : esc(service.seller)} ${!service.sample ? presenceBadge(!!service.online) : ''}</span><strong>${rupiah(service.price)}</strong></div>`
+  const completed = Number(service.completedOrders || 0)
+  const wrText = service.winRate != null ? `${esc(service.winRate)}%` : 'Baru'
+  const activeCount = Number(service.activeOrders || 0)
+  const maxActive = Number(service.maxActiveOrders || 5)
+  const full = !!service.slotFull || activeCount >= maxActive
+  const buyerActiveCount = Number(model.actor?.activeBuyerOrders || 0)
+  const details = `<div class="dialog-art">${picture(game.image, 760)}</div><div class="eyebrow">${esc(game.name)} / ${esc(service.category)}</div><p>${esc(service.description)}</p><div class="service-duration-line">${icon('clock')} Estimasi pengerjaan: <strong>${esc(formatDuration(service.durationHours || 24))}</strong></div><div class="service-stats modal-stats"><span>${icon('check')} <strong>${esc(completed)}</strong> pesanan selesai</span><span>${icon('trophy')} Win Rate <strong>${wrText}</strong></span><span class="${full ? 'slot-stat-full' : ''}">${icon('users')} <strong>${esc(activeCount)}/${esc(maxActive)}</strong> pesanan aktif</span></div><div class="price-line"><span class="seller-status-inline">${service.slug ? `<a href="/joki/${esc(service.slug)}" data-link>${esc(service.seller)} ${icon('external')}</a>` : esc(service.seller)} ${!service.sample ? presenceBadge(!!service.online) : ''}</span><strong>${rupiah(service.price)}</strong></div>`
   if (service.sample) {
     modal(service.title, `${details}<div class="callout">${icon('alert')} Ini contoh katalog, bukan penawaran yang dapat dipesan.</div>${button('Jelajahi Layanan', 'close', 'primary')}`, 'DETAIL LAYANAN')
+    return
+  }
+  if (full) {
+    modal(service.title, `${details}<div class="callout">${icon('alert')} Penjoki ini sedang menangani maksimal ${maxActive} pesanan aktif. Silakan pilih penjoki lain yang masih memiliki slot kosong.</div>${button('Pilih Penjoki Lain', 'close', 'primary')}`, 'DETAIL LAYANAN')
     return
   }
   if (!model.user) {
     modal(service.title, `${details}${button('Masuk untuk Memesan', `order-login:${service.id}`, 'primary')}`, 'DETAIL LAYANAN')
     return
   }
+  if (buyerActiveCount >= 3) {
+    modal(service.title, `${details}<div class="callout">${icon('alert')} Anda sudah memiliki ${buyerActiveCount} pesanan aktif. Pemain hanya dapat melakukan maksimal 3 pesanan aktif dalam satu waktu.</div><a href="/dashboard/pesanan" data-link class="btn primary">Lihat Pesanan Aktif ${icon('arrow-right')}</a>`, 'DETAIL LAYANAN')
+    return
+  }
   const key = crypto.randomUUID()
   const element = modal(service.title, `${details}<form class="form" data-form="order">${field('Target dan jadwal', textarea('detail', '', 'Contoh: dari Epic I ke Mythic, tersedia malam hari.', false), 'Jangan masukkan kata sandi atau kode OTP. Penjoki harus mengonfirmasi dalam 15 menit.')}${submit('Pesan & Tahan Saldo')}</form>`, 'DETAIL LAYANAN')
   bindForms(element, { order: async data => {
     const result = await api('transactions', { ...data, key, kind: 'order', listingId: service.id })
+    if (model.actor) model.actor.activeBuyerOrders = (model.actor.activeBuyerOrders || 0) + 1
     dialog.close()
     toast('Pesanan dibuat dan saldo ditahan.')
     navigate(`/dashboard/pesanan/${result.id}`)
@@ -434,7 +472,12 @@ document.addEventListener('click', event => {
     document.querySelector(item === 'all' ? '#games' : '#market')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   } else if (action === 'category') {
     model.category = item; model.showAll = false
-    for (const pill of document.querySelectorAll('.pill')) { pill.classList.toggle('active', pill === target); pill.setAttribute('aria-pressed', String(pill === target)) }
+    for (const pill of document.querySelectorAll('.pills .pill')) { pill.classList.toggle('active', pill === target); pill.setAttribute('aria-pressed', String(pill === target)) }
+    renderListings()
+  } else if (action === 'toggle-available') {
+    model.onlyAvailable = !model.onlyAvailable; model.showAll = false
+    target.classList.toggle('active', model.onlyAvailable)
+    target.setAttribute('aria-pressed', String(model.onlyAvailable))
     renderListings()
   } else if (action === 'service') showService(item)
   else if (action === 'order-login') { selectedOrder = item; openAuth('login') }
