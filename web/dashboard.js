@@ -188,22 +188,45 @@ function summary(snapshot) {
     ${!staff ? topReferrersPanel(snapshot) : ''}`
 }
 
-function merchantContactLinks(merchant) {
+function contactChipsHtml(contact) {
+  if (!contact) return ''
   const items = []
-  if (merchant.phone) {
-    const clean = merchant.phone.replace(/[^\d+]/g, '')
-    items.push(`<a class="contact-chip" href="tel:${esc(clean)}">${icon('message')} ${esc(merchant.phone)}</a>`)
+  if (contact.phone) {
+    const clean = contact.phone.replace(/[^\d+]/g, '')
+    items.push(`<a class="contact-chip" href="tel:${esc(clean)}">${icon('message')} ${esc(contact.phone)}</a>`)
   }
-  if (merchant.whatsapp) {
-    let digits = merchant.whatsapp.replace(/\D/g, '')
+  if (contact.whatsapp) {
+    let digits = contact.whatsapp.replace(/\D/g, '')
     if (digits.startsWith('0')) digits = `62${digits.slice(1)}`
-    items.push(`<a class="contact-chip wa" href="https://wa.me/${esc(digits)}" target="_blank" rel="noopener noreferrer">${icon('external')} WA: ${esc(merchant.whatsapp)}</a>`)
+    items.push(`<a class="contact-chip wa" href="https://wa.me/${esc(digits)}" target="_blank" rel="noopener noreferrer">${icon('external')} WA: ${esc(contact.whatsapp)}</a>`)
   }
-  if (merchant.telegram) {
-    const handle = merchant.telegram.replace(/^@/, '')
+  if (contact.telegram) {
+    const handle = contact.telegram.replace(/^@/, '')
     items.push(`<a class="contact-chip tg" href="https://t.me/${esc(handle)}" target="_blank" rel="noopener noreferrer">${icon('external')} @${esc(handle)}</a>`)
   }
+  if (contact.email) {
+    items.push(`<a class="contact-chip mail" href="mailto:${esc(contact.email)}">${icon('message')} ${esc(contact.email)}</a>`)
+  }
   return items.length ? `<div class="contact-chips">${items.join('')}</div>` : ''
+}
+
+function merchantContactLinks(merchant) {
+  return contactChipsHtml(merchant)
+}
+
+function adminContactBox(adminContact, isDeposit = true) {
+  const chips = contactChipsHtml(adminContact)
+  const name = adminContact?.name || 'Admin JokiHub'
+  return `<div class="admin-contact-box">
+    <div class="merchant-card-head">
+      <div>
+        <strong>${icon('shield')} Kontak ${esc(name)}</strong>
+        <p>${isDeposit ? 'Hubungi admin untuk konfirmasi cepat atau menanyakan rekening tujuan saat melakukan deposit merchant.' : 'Hubungi admin apabila membutuhkan bantuan terkait transaksi merchant.'}</p>
+      </div>
+      ${adminContact?.online ? presenceBadge(true) : ''}
+    </div>
+    ${chips || notice('Kontak langsung admin belum ditambahkan. Setelah permintaan dibuat, kamu tetap bisa mengirim pesan di ruang chat transaksi atau lewat menu Bantuan.')}
+  </div>`
 }
 
 function merchantCardHtml(m, cashEnabled) {
@@ -305,8 +328,11 @@ function dealView(state) {
     : 0
   const boosterAtLimit = boosterAcceptedCount >= 5
   const boosterLimitNotice = boosterAtLimit ? notice('Anda sudah menangani maksimal 5 pesanan aktif. Selesaikan pesanan yang berjalan sebelum menerima pesanan baru.') : ''
+  const merchantAdminContact = (deal.kind === 'merchant_deposit' || deal.kind === 'merchant_withdrawal') && deal.adminContact && !isStaff(actor)
+    ? adminContactBox(deal.adminContact, deal.kind === 'merchant_deposit')
+    : ''
   return `${dashLink(deal.kind === 'order' ? 'pesanan' : 'dompet', 'Kembali ke daftar', 'chevron-left')}
-    <section class="dash-panel"><div class="deal-heading"><div><div class="eyebrow">${esc(kindLabels[deal.kind])} · ${esc(deal.id.slice(0, 8))}</div><h3>${esc(deal.title)}</h3></div>${badge(statusLabels[deal.status], deal.status)}</div><div class="deal-meta"><span>Nilai transaksi <strong>${rupiah(deal.amount)}</strong></span>${deal.kind === 'order' && deal.durationHours ? `<span>Estimasi pengerjaan <strong>${esc(formatDuration(deal.durationHours))}</strong></span>` : ''}${deal.kind === 'order' && deal.fee ? `<span>Biaya platform <strong>${rupiah(deal.fee)}</strong></span>` : ''}${cashFeeMeta}${deal.proofReviewedAt ? `<span>Bukti diperiksa <strong>${date(deal.proofReviewedAt)}</strong></span>` : ''}</div>${pendingCountdown}${workCountdown}${boosterLimitNotice}${deal.detail ? `<p class="preserve-text">${esc(deal.detail)}</p>` : ''}${openTransfer}${deal.bank ? `<dl class="transfer-info"><dt>Rekening tujuan</dt><dd>${esc(deal.bank)}</dd><dt>Kontak pengaju</dt><dd>${esc(deal.phone)}</dd>${deal.bankReference ? `<dt>Referensi bank</dt><dd>${esc(deal.bankReference)}</dd>` : ''}</dl>` : ''}${deal.proof ? `<a class="btn secondary" href="/api/transactions/${esc(deal.id)}/proof" target="_blank" rel="noopener noreferrer">${icon('external')} Lihat Bukti Pembayaran</a>` : ''}<div class="action-row">${deal.actions.map(action => button(actionLabels[action], `dash-action:${action}`, ['cancel','dispute','refund'].includes(action) ? 'danger' : 'primary', action === 'review' ? 'star' : '')).join('')}</div>${deal.review ? `<div class="callout">${icon('star')}<span>${esc(deal.review.rating)} / 5 · ${esc(deal.review.body)}</span></div>` : ''}</section>
+    <section class="dash-panel"><div class="deal-heading"><div><div class="eyebrow">${esc(kindLabels[deal.kind])} · ${esc(deal.id.slice(0, 8))}</div><h3>${esc(deal.title)}</h3></div>${badge(statusLabels[deal.status], deal.status)}</div><div class="deal-meta"><span>Nilai transaksi <strong>${rupiah(deal.amount)}</strong></span>${deal.kind === 'order' && deal.durationHours ? `<span>Estimasi pengerjaan <strong>${esc(formatDuration(deal.durationHours))}</strong></span>` : ''}${deal.kind === 'order' && deal.fee ? `<span>Biaya platform <strong>${rupiah(deal.fee)}</strong></span>` : ''}${cashFeeMeta}${deal.proofReviewedAt ? `<span>Bukti diperiksa <strong>${date(deal.proofReviewedAt)}</strong></span>` : ''}</div>${pendingCountdown}${workCountdown}${boosterLimitNotice}${deal.detail ? `<p class="preserve-text">${esc(deal.detail)}</p>` : ''}${openTransfer}${deal.bank ? `<dl class="transfer-info"><dt>Rekening tujuan</dt><dd>${esc(deal.bank)}</dd><dt>Kontak pengaju</dt><dd>${esc(deal.phone)}</dd>${deal.bankReference ? `<dt>Referensi bank</dt><dd>${esc(deal.bankReference)}</dd>` : ''}</dl>` : ''}${merchantAdminContact}${deal.proof ? `<a class="btn secondary" href="/api/transactions/${esc(deal.id)}/proof" target="_blank" rel="noopener noreferrer">${icon('external')} Lihat Bukti Pembayaran</a>` : ''}<div class="action-row">${deal.actions.map(action => button(actionLabels[action], `dash-action:${action}`, ['cancel','dispute','refund'].includes(action) ? 'danger' : 'primary', action === 'review' ? 'star' : '')).join('')}</div>${deal.review ? `<div class="callout">${icon('star')}<span>${esc(deal.review.rating)} / 5 · ${esc(deal.review.body)}</span></div>` : ''}</section>
     ${panel('Chat & Catatan Transaksi', `${deal.thread.length >= 150 ? button('Muat Pesan Lebih Lama', 'dash-older', 'secondary') : ''}<div class="chat-thread" id="thread">${chatMessages(deal, actor)}</div>${deal.canSend ? form('chat', field('Pesan', textarea('body', '', 'Tulis pesan tanpa kata sandi atau kode OTP.')), 'Kirim Pesan') : ''}`)}`
 }
 
@@ -385,7 +411,7 @@ function financialView(snapshot) {
 
 function settingsView(snapshot) {
   const { info } = snapshot
-  return panel('Kebijakan Marketplace', form('settings', `${field('Biaya admin (%)', input('feeBps', { type: 'number', min: 0, max: 100, step: '0.01', value: info.feeBps / 100 }))}${field('Komisi referral (%)', input('referralBps', { type: 'number', min: 0, max: 100, step: '0.01', value: info.referralBps / 100 }), 'Komisi diambil dari biaya admin dan nilainya tidak boleh melebihi biaya admin.')}${field('Batas minimal deposit merchant (Rp)', input('merchantMinDeposit', { type: 'number', min: 1000, max: 100000000, step: '1', value: info.merchantMinDeposit || 10000 }), 'Nominal minimum yang dapat diajukan merchant saat deposit ke platform.')}${field('Durasi minimal ganti peran (hari)', input('roleSwitchDays', { type: 'number', min: 0, max: 365, step: '1', value: info.roleSwitchDays ?? 1 }), 'Batas waktu tunggu (dalam hari) sebelum pemain, penjoki, atau merchant boleh mengganti perannya lagi. Isi 0 untuk tanpa jeda.')}${field('Teks banner promosi', input('promo', { value: info.promo, length: 180, required: false }))}${field('Domain kustom login Google (authDomain)', input('customAuthDomain', { value: info.customAuthDomain || '', length: 120, required: false, placeholder: 'Contoh: jokihub.id atau domain-web-anda' }), 'Opsional. Pastikan https://domain-anda/__/auth/handler sudah ditambahkan di Authorized redirect URIs Google Cloud & Authorized domains Firebase.')}${field('Package ID Android Play Store (TWA)', input('androidPackageName', { value: info.androidPackageName || 'id.jokihub.app', length: 120, required: false, placeholder: 'id.jokihub.app' }), 'Dipakai untuk verifikasi Digital Asset Links (/.well-known/assetlinks.json) saat memaketkan aplikasi ke Google Play Store.')}${field('SHA-256 Fingerprint Play Console', textarea('androidSha256', info.androidSha256 || '', 'Contoh: AA:BB:CC:... (pisahkan dengan baris baru jika lebih dari satu)', false), 'Salin SHA-256 certificate fingerprint dari Google Play Console → App Integrity atau keystore rilis agar aplikasi Android berjalan full-screen tanpa address bar.')}${field('Rekening penerima untuk merchant', input('bank', { value: info.bank, length: 180, required: false, placeholder: 'Bank · nomor rekening · atas nama' }))}${checkbox('cashEnabled','Aktifkan transaksi melalui transfer bank', info.cashEnabled)}${checkbox('operationalReady','Saya telah meninjau kewajiban operasional dan kepatuhan, rekening, verifikasi identitas manual, serta prosedur rekonsiliasi.')}${notice('Transfer bank dinonaktifkan secara default. Aktifkan hanya setelah alur pembayaran, verifikasi, dan kepatuhan ditinjau.')}`, 'Simpan Pengaturan'))
+  return panel('Kebijakan Marketplace', form('settings', `${field('Biaya admin (%)', input('feeBps', { type: 'number', min: 0, max: 100, step: '0.01', value: info.feeBps / 100 }))}${field('Komisi referral (%)', input('referralBps', { type: 'number', min: 0, max: 100, step: '0.01', value: info.referralBps / 100 }), 'Komisi diambil dari biaya admin dan nilainya tidak boleh melebihi biaya admin.')}${field('Batas minimal deposit merchant (Rp)', input('merchantMinDeposit', { type: 'number', min: 1000, max: 100000000, step: '1', value: info.merchantMinDeposit || 10000 }), 'Nominal minimum yang dapat diajukan merchant saat deposit ke platform.')}${field('Durasi minimal ganti peran (hari)', input('roleSwitchDays', { type: 'number', min: 0, max: 365, step: '1', value: info.roleSwitchDays ?? 1 }), 'Batas waktu tunggu (dalam hari) sebelum pemain, penjoki, atau merchant boleh mengganti perannya lagi. Isi 0 untuk tanpa jeda.')}${field('Teks banner promosi', input('promo', { value: info.promo, length: 180, required: false }))}${field('Domain kustom login Google (authDomain)', input('customAuthDomain', { value: info.customAuthDomain || '', length: 120, required: false, placeholder: 'Contoh: jokihub.id atau domain-web-anda' }), 'Opsional. Pastikan https://domain-anda/__/auth/handler sudah ditambahkan di Authorized redirect URIs Google Cloud & Authorized domains Firebase.')}${field('Package ID Android Play Store (TWA)', input('androidPackageName', { value: info.androidPackageName || 'id.jokihub.app', length: 120, required: false, placeholder: 'id.jokihub.app' }), 'Dipakai untuk verifikasi Digital Asset Links (/.well-known/assetlinks.json) saat memaketkan aplikasi ke Google Play Store.')}${field('SHA-256 Fingerprint Play Console', textarea('androidSha256', info.androidSha256 || '', 'Contoh: AA:BB:CC:... (pisahkan dengan baris baru jika lebih dari satu)', false), 'Salin SHA-256 certificate fingerprint dari Google Play Console → App Integrity atau keystore rilis agar aplikasi Android berjalan full-screen tanpa address bar.')}${field('Rekening penerima untuk merchant', input('bank', { value: info.bank, length: 180, required: false, placeholder: 'Bank · nomor rekening · atas nama' }))}${field('WhatsApp Admin (untuk merchant)', input('adminWhatsapp', { value: info.adminWhatsapp || '', type: 'tel', length: 24, required: false, placeholder: 'Contoh: 081234567890' }), 'Ditampilkan kepada merchant saat melakukan deposit agar dapat menghubungi admin.')}${field('No. HP / Telepon Admin', input('adminPhone', { value: info.adminPhone || '', type: 'tel', length: 24, required: false, placeholder: 'Contoh: 081234567890' }))}${field('Telegram Admin', input('adminTelegram', { value: info.adminTelegram ? `@${info.adminTelegram}` : '', length: 64, required: false, placeholder: 'Contoh: @admin_jokihub' }))}${field('Email Kontak Admin (opsional)', input('adminEmail', { value: info.adminEmail || '', type: 'email', length: 120, required: false, placeholder: 'Contoh: admin@jokihub.id' }))}${checkbox('cashEnabled','Aktifkan transaksi melalui transfer bank', info.cashEnabled)}${checkbox('operationalReady','Saya telah meninjau kewajiban operasional dan kepatuhan, rekening, verifikasi identitas manual, serta prosedur rekonsiliasi.')}${notice('Transfer bank dinonaktifkan secara default. Aktifkan hanya setelah alur pembayaran, verifikasi, dan kepatuhan ditinjau.')}`, 'Simpan Pengaturan'))
 }
 
 function render(state) {
@@ -507,7 +533,8 @@ function cashForm(state, op, preselectId = '') {
     const rateLabel = bps ? `Potongan ${depositing ? 'Depo' : 'WD'} ${(bps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
     return [item.id, `[${item.online ? 'Online' : 'Offline'}] ${item.name} · Saldo ${rupiah(item.available || 0)} · Min ${rupiah(minimum)} · ${rateLabel}`]
   })
-  const detail = !merchant && !sortedMerchants.length ? boxEmpty('Belum ada merchant terdaftar', 'Pilih kembali setelah merchant memublikasikan iklannya.', 'wallet') : form('cash', `${!merchant ? `${field('Merchant terdaftar', select('merchantId', merchantOptions, initialId))}<div class="merchant-selected-info" id="merchant-selected-info"></div>` : ''}${field('Jumlah (Rp)', input('amount', { type: 'number', min: minAmount, max: 100000000, step: '1', placeholder: `Minimal ${minAmount}` }), kind === 'merchant_deposit' ? `Batas minimal deposit merchant: ${rupiah(minAmount)}.` : '')}<div class="callout rate-preview" id="cash-preview" hidden></div>${merchant || !depositing ? field(depositing ? 'Rekening asal' : 'Rekening tujuan', input('bank', { value: actor.bank, length: 180, placeholder: 'Bank · nomor rekening · atas nama' })) : ''}${field('Nomor HP yang dapat dihubungi', input('phone', { type: 'tel', value: actor.phone, length: 24 }))}${notice('Jangan transfer sebelum pihak terkait menerima permintaan. Pembayaran dilakukan secara manual melalui bank.')}`, 'Buat Permintaan')
+  const adminContactMarkup = merchant && depositing ? adminContactBox(info.adminContact, true) : ''
+  const detail = !merchant && !sortedMerchants.length ? boxEmpty('Belum ada merchant terdaftar', 'Pilih kembali setelah merchant memublikasikan iklannya.', 'wallet') : form('cash', `${adminContactMarkup}${!merchant ? `${field('Merchant terdaftar', select('merchantId', merchantOptions, initialId))}<div class="merchant-selected-info" id="merchant-selected-info"></div>` : ''}${field('Jumlah (Rp)', input('amount', { type: 'number', min: minAmount, max: 100000000, step: '1', placeholder: `Minimal ${minAmount}` }), kind === 'merchant_deposit' ? `Batas minimal deposit merchant: ${rupiah(minAmount)}.` : '')}<div class="callout rate-preview" id="cash-preview" hidden></div>${merchant || !depositing ? field(depositing ? 'Rekening asal' : 'Rekening tujuan', input('bank', { value: actor.bank, length: 180, placeholder: 'Bank · nomor rekening · atas nama' })) : ''}${field('Nomor HP yang dapat dihubungi', input('phone', { type: 'tel', value: actor.phone, length: 24 }))}${notice('Jangan transfer sebelum pihak terkait menerima permintaan. Pembayaran dilakukan secara manual melalui bank.')}`, 'Buat Permintaan')
   const element = modal(kindLabels[kind], detail, 'DOMPET JOKIHUB')
   if (!merchant && sortedMerchants.length) {
     const preview = element.querySelector('#cash-preview')

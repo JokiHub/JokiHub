@@ -95,6 +95,11 @@ export interface MarketSettings {
   merchantMinDeposit: number
   roleSwitchDays: number
   bank: string
+  adminAccountId?: string
+  adminPhone?: string
+  adminWhatsapp?: string
+  adminTelegram?: string
+  adminEmail?: string
   promo: string
   customAuthDomain?: string
   androidPackageName?: string
@@ -107,7 +112,7 @@ export const MAX_BUYER_ACTIVE_ORDERS = 3
 export const MAX_BOOSTER_ACTIVE_ORDERS = 5
 export const ACTIVE_ORDER_STATUSES: ReadonlyArray<Deal['status']> = ['pending', 'active', 'confirmation', 'disputed']
 export const ACCEPTED_ORDER_STATUSES: ReadonlyArray<Deal['status']> = ['active', 'confirmation', 'disputed']
-export const defaults: MarketSettings = { id: 1, feeBps: 1000, referralBps: 500, cashEnabled: false, merchantMinDeposit: 10000, roleSwitchDays: 1, bank: '', promo: 'Ajak teman, dapatkan komisi referral hingga 5%.', customAuthDomain: '', androidPackageName: 'id.jokihub.app', androidSha256: '' }
+export const defaults: MarketSettings = { id: 1, feeBps: 1000, referralBps: 500, cashEnabled: false, merchantMinDeposit: 10000, roleSwitchDays: 1, bank: '', adminAccountId: '', adminPhone: '', adminWhatsapp: '', adminTelegram: '', adminEmail: '', promo: 'Ajak teman, dapatkan komisi referral hingga 5%.', customAuthDomain: '', androidPackageName: 'id.jokihub.app', androidSha256: '' }
 export const dealNames = { order: 'Pesanan joki', deposit: 'Deposit', withdrawal: 'Penarikan', merchant_deposit: 'Deposit merchant', merchant_withdrawal: 'Penarikan merchant' }
 
 export class Problem extends Error {

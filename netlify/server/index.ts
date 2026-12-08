@@ -4,7 +4,7 @@ export interface Config { path: string }
 export interface Context { deploy?: { context?: string } }
 import { adminAuth, bucket, firestore } from '../../db/index'
 import {
-  type Account, ACTIVE_ORDER_STATUSES, type Actor, MAX_BOOSTER_ACTIVE_ORDERS, Problem,
+  type Account, ACTIVE_ORDER_STATUSES, type Actor, MAX_BOOSTER_ACTIVE_ORDERS, type MarketSettings, Problem,
   announce, autoHideInactiveBoosterListings, canRefer, catalog, computeSellerOrderStats,
   configuration, createDeal, dealActions, dealExpiresAt, deleteListing, ensure, fresh, getDeal,
   id, integer, invalidateCatalogCache, invalidateConfigCache, isAccountInactiveTooLong,
@@ -227,6 +227,37 @@ async function lookupReferralCode(rawCode: string | null) {
 const actorCache = new Map<string, { actor: Actor; expiresAt: number }>()
 const dashboardCache = new Map<string, { data: unknown; expiresAt: number }>()
 
+type AdminContactInfo = {
+  name: string
+  phone: string
+  whatsapp: string
+  telegram: string
+  email: string
+  online: boolean
+}
+
+async function resolveAdminContact(info: MarketSettings): Promise<AdminContactInfo> {
+  const envAdminEmail = (process.env.JOKIHUB_ADMIN_EMAIL || process.env.RANKFORGE_ADMIN_EMAIL)?.trim().toLowerCase() || ''
+  let adminAcc: Account | undefined
+  try {
+    if (info.adminAccountId && uidPattern.test(info.adminAccountId)) {
+      const snap = await firestore.collection('accounts').doc(info.adminAccountId).get()
+      adminAcc = snap.data() as Account | undefined
+    } else if (envAdminEmail) {
+      const snap = await firestore.collection('accounts').where('email', '==', envAdminEmail).limit(1).get()
+      adminAcc = snap.docs[0]?.data() as Account | undefined
+    }
+  } catch {}
+  return {
+    name: adminAcc?.name || 'Admin JokiHub',
+    phone: info.adminPhone || adminAcc?.phone || '',
+    whatsapp: info.adminWhatsapp || adminAcc?.whatsapp || '',
+    telegram: info.adminTelegram || adminAcc?.telegram || '',
+    email: info.adminEmail || adminAcc?.email || envAdminEmail || '',
+    online: adminAcc ? isAccountOnline(adminAcc) : false,
+  }
+}
+
 async function dashboard(actor: Actor) {
   await sweepExpiredPending()
   const getTickets = async () => {
@@ -398,6 +429,9 @@ async function dashboard(actor: Actor) {
   const lastAlertId = currentAccount.lastAlertId ?? 0
   const activeBuyerOrders = deals.filter(d => d.kind === 'order' && d.requesterId === actor.id && ACTIVE_ORDER_STATUSES.includes(d.status)).length
   const activeBoosterOrders = deals.filter(d => d.kind === 'order' && d.partnerId === actor.id && ACTIVE_ORDER_STATUSES.includes(d.status)).length
+  const adminContact = (currentAccount.role === 'merchant' || actor.admin)
+    ? await resolveAdminContact(info)
+    : undefined
   const result = {
     actor: {
       id: actor.id, name: currentAccount.name, slug: currentAccount.slug, role: actor.admin ? 'admin' : currentAccount.role,
@@ -417,7 +451,19 @@ async function dashboard(actor: Actor) {
       activeBoosterOrders,
     },
     verification: { hasDocument: !!currentAccount.kycDocument, reason: currentAccount.kycRejection || null, requests: verificationRequests },
-    info: { feeBps: info.feeBps, referralBps: info.referralBps, cashEnabled: info.cashEnabled, merchantMinDeposit: info.merchantMinDeposit || 10000, roleSwitchDays: info.roleSwitchDays ?? 1, bank: actor.admin ? info.bank : undefined, promo: info.promo, customAuthDomain: info.customAuthDomain || '', androidPackageName: actor.admin ? (info.androidPackageName || 'id.jokihub.app') : undefined, androidSha256: actor.admin ? (info.androidSha256 || '') : undefined },
+    info: {
+      feeBps: info.feeBps, referralBps: info.referralBps, cashEnabled: info.cashEnabled,
+      merchantMinDeposit: info.merchantMinDeposit || 10000, roleSwitchDays: info.roleSwitchDays ?? 1,
+      bank: actor.admin ? info.bank : undefined,
+      adminPhone: actor.admin ? (info.adminPhone || '') : undefined,
+      adminWhatsapp: actor.admin ? (info.adminWhatsapp || '') : undefined,
+      adminTelegram: actor.admin ? (info.adminTelegram || '') : undefined,
+      adminEmail: actor.admin ? (info.adminEmail || '') : undefined,
+      adminContact,
+      promo: info.promo, customAuthDomain: info.customAuthDomain || '',
+      androidPackageName: actor.admin ? (info.androidPackageName || 'id.jokihub.app') : undefined,
+      androidSha256: actor.admin ? (info.androidSha256 || '') : undefined,
+    },
     deals: deals.map(deal => ({
       id: deal.id, title: deal.title, kind: deal.kind, status: deal.status, amount: deal.amount, fee: deal.fee,
       updated: deal.updatedAt, expiresAt: dealExpiresAt(deal), durationHours: deal.durationHours || null, workDeadline: deal.workDeadline || null,
@@ -458,9 +504,11 @@ async function dealDetails(actor: Actor, dealId: string, page: string | null) {
         .slice(0, 150)
     }
   }
-  const [msgDocs, reviewSnap] = await Promise.all([
+  const isMerchantPlatformDeal = deal.kind === 'merchant_deposit' || deal.kind === 'merchant_withdrawal'
+  const [msgDocs, reviewSnap, adminContact] = await Promise.all([
     getMessages(),
     firestore.collection('reviews').doc(deal.id).get(),
+    isMerchantPlatformDeal ? configuration().then(resolveAdminContact) : Promise.resolve(undefined),
   ])
   const thread = msgDocs.map(m => ({ id: m.id, authorId: m.authorId, author: m.authorName || 'Pengguna', body: m.body, created: m.createdAt })).reverse()
   const review = reviewSnap.exists ? { rating: reviewSnap.data()!.rating, body: reviewSnap.data()!.body } : null
@@ -475,6 +523,7 @@ async function dealDetails(actor: Actor, dealId: string, page: string | null) {
     phone: canSeePayment ? phone : '', bankReference: canSeePayment ? bankReference : null,
     proof: canSeePayment && !!proofType, actions, thread, review, canSend,
     canPay: actor.id === payerFor(deal) && deal.status === 'active',
+    adminContact,
   }
 }
 
@@ -584,6 +633,7 @@ async function profile(actor: Actor, data: Record<string, unknown>) {
     announce(tx, [actor.id], 'account', roleChanged ? `Peran akun diubah menjadi ${roleLabels[role] || role}.` : 'Profil akun diperbarui.')
   })
   invalidateCatalogCache()
+  if (actor.admin) dashboardCache.clear()
   topReferrersCache = null
 }
 
@@ -725,12 +775,24 @@ async function storeSettings(actor: Actor, data: Record<string, unknown>) {
       .filter(Boolean)
     for (const fp of rawSha) ensure(/^([A-F0-9]{2}:){31}[A-F0-9]{2}$/.test(fp), 'Format SHA-256 fingerprint Android tidak valid (contoh: AA:BB:CC:...).')
     const androidSha256 = rawSha.join('\n')
-    const values = { id: 1, feeBps, referralBps, bank, cashEnabled, merchantMinDeposit, roleSwitchDays, promo: text(data.promo, 180), customAuthDomain: rawDomain, androidPackageName, androidSha256 }
+    const adminPhone = text(data.adminPhone ?? '', 24)
+    const adminWhatsapp = text(data.adminWhatsapp ?? '', 24)
+    const adminTelegram = normalizeTelegram(data.adminTelegram ?? '')
+    const adminEmail = text(data.adminEmail ?? '', 120).toLowerCase()
+    if (adminPhone) ensure(/^\+?[\d -]{8,23}$/.test(adminPhone), 'Nomor HP admin tidak valid.')
+    if (adminWhatsapp) ensure(/^\+?[\d -]{8,23}$/.test(adminWhatsapp), 'Nomor WhatsApp admin tidak valid.')
+    if (adminEmail) ensure(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail), 'Format email kontak admin tidak valid.')
+    const values = {
+      id: 1, feeBps, referralBps, bank, cashEnabled, merchantMinDeposit, roleSwitchDays,
+      adminAccountId: actor.id, adminPhone, adminWhatsapp, adminTelegram, adminEmail,
+      promo: text(data.promo, 180), customAuthDomain: rawDomain, androidPackageName, androidSha256,
+    }
     tx.set(firestore.collection('settings').doc('market'), values)
     announce(tx, [actor.id], 'settings', 'Pengaturan marketplace diperbarui.')
   })
   invalidateConfigCache()
   invalidateCatalogCache()
+  dashboardCache.clear()
 }
 
 async function ticketAction(actor: Actor, data: Record<string, unknown>, ticketId?: string) {
