@@ -15,6 +15,7 @@ import {
 
 let auth = null
 let tiktokEnabled = false
+let customDomain = ''
 
 function readEnvConfig() {
   const env = import.meta.env || {}
@@ -36,6 +37,7 @@ async function ensureAuth() {
     if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
       const data = await res.json()
       tiktokEnabled = !!data.tiktokEnabled
+      customDomain = typeof data.customDomain === 'string' ? data.customDomain.trim() : ''
       if (data.firebase?.apiKey) {
         config = {
           ...config,
@@ -53,6 +55,7 @@ async function ensureAuth() {
 }
 
 export const isTikTokEnabled = () => tiktokEnabled
+export const getCustomDomain = () => customDomain
 export const isAuthReady = () => !!auth
 
 let cachedToken = null
