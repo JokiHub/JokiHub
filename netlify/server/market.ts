@@ -1189,12 +1189,34 @@ export async function promoteListing(actor: Actor, listingId: string, rawKey?: u
     tx.update(firestore.collection('accounts').doc(current.id), { available: nextAvail, lastActiveAt: nowIso })
     tx.update(listingRef, { promotedAt: nowIso, promotedUntil: nextUntilIso })
 
-    const debitRef = firestore.collection('ledger').doc(randomUUID())
-    tx.set(debitRef, { id: debitRef.id, transactionId: null, accountId: current.id, event: 'listing_promotion', available: -price, held: 0, created: nowIso })
-    const feeRef = firestore.collection('ledger').doc(randomUUID())
-    tx.set(feeRef, { id: feeRef.id, transactionId: null, accountId: null, event: 'promotion_fee', available: price, held: 0, created: nowIso })
+    const dealId = randomUUID()
+    const dealRef = firestore.collection('transactions').doc(dealId)
+    const promoDeal: Deal = {
+      id: dealId,
+      key: requestKey || dealId,
+      kind: 'promotion',
+      status: 'completed',
+      requesterId: current.id,
+      listingId: existing.id,
+      listingType: existing.listingType || 'joki',
+      title: `Promosi Iklan: ${existing.title}`,
+      detail: `Durasi promosi ${config.adPromoDurationHours} jam`,
+      amount: price,
+      fee: price,
+      commission: 0,
+      bank: '',
+      phone: current.phone || '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    tx.set(dealRef, promoDeal)
 
-    announce(tx, [current.id], 'account', `Iklan "${existing.title}" dipromosikan di urutan teratas.`, undefined)
+    const debitRef = firestore.collection('ledger').doc(randomUUID())
+    tx.set(debitRef, { id: debitRef.id, transactionId: dealId, accountId: current.id, event: 'listing_promotion', available: -price, held: 0, created: nowIso })
+    const feeRef = firestore.collection('ledger').doc(randomUUID())
+    tx.set(feeRef, { id: feeRef.id, transactionId: dealId, accountId: null, event: 'promotion_fee', available: price, held: 0, created: nowIso })
+
+    announce(tx, [current.id], 'account', `Iklan "${existing.title}" dipromosikan di urutan teratas.`, dealId)
   })
   invalidateOnboardCache(actor.id)
   invalidateCatalogCache()

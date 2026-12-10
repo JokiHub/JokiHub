@@ -3,7 +3,7 @@ import { categories, games, otherCategories } from './games'
 import { api, bindForms, boxEmpty, button, date, esc, field, formatCountdown, formatDuration, formatWorkCountdown, icon, input, modal, presenceBadge, rupiah, select, submit, textarea, toast } from './ui'
 
 const statusLabels = { pending: 'Menunggu', active: 'Diproses', confirmation: 'Konfirmasi', disputed: 'Banding', completed: 'Selesai', cancelled: 'Dibatalkan' }
-const kindLabels = { order: 'Pesanan', deposit: 'Deposit', withdrawal: 'Penarikan', merchant_deposit: 'Deposit merchant', merchant_withdrawal: 'Penarikan merchant' }
+const kindLabels = { order: 'Pesanan', deposit: 'Deposit', withdrawal: 'Penarikan', merchant_deposit: 'Deposit merchant', merchant_withdrawal: 'Penarikan merchant', promotion: 'Promosi Iklan' }
 const kycLabels = { unverified: 'Belum terverifikasi', pending: 'Menunggu Verifikasi Admin', approved: 'Terverifikasi', rejected: 'Verifikasi ditolak' }
 const actionLabels = { accept: 'Terima & Konfirmasi', finish: 'Tandai Order Selesai', confirm: 'Konfirmasi Hasil', verify_proof: 'Konfirmasi Selesai', refund: 'Kembalikan Saldo', release: 'Selesaikan & Lepas Saldo', cancel: 'Batalkan', dispute: 'Ajukan Banding', proof: 'Upload Bukti Transfer', review: 'Beri Ulasan' }
 const tabs = {
@@ -225,7 +225,8 @@ function transactionList(items, tab, staffView = false) {
     const deadlineMs = item.kind === 'order' && item.status === 'active' && item.workDeadline ? new Date(item.workDeadline).getTime() - Date.now() : null
     const deadline = deadlineMs != null ? `<span class="deadline-badge ${deadlineMs <= 0 ? 'overdue' : ''}" data-deadline="${esc(item.workDeadline)}" title="Estimasi selesai pengerjaan">${deadlineMs > 0 ? formatWorkCountdown(deadlineMs) : 'Melewati estimasi'}</span>` : ''
     const cancelBtn = item.canCancel ? button('Batalkan', `dash-cancel:${esc(item.id)}`, 'danger') : ''
-    return `<div class="transaction-row"><a href="/dashboard/${item.kind === 'order' ? 'pesanan' : 'dompet'}/${esc(item.id)}" data-link class="row-link"><span class="feature-icon">${icon(item.kind === 'order' ? 'gamepad' : item.kind.includes('deposit') ? 'arrow-down-left' : 'arrow-up-right')}</span><span class="row-main"><strong>${esc(item.title)}</strong><small>${esc(kindLabels[item.kind])}${!staffView && item.direction === 'in' ? ' · Masuk' : ''} · ${date(item.updated)}</small></span>${timer}${deadline}${badge(statusLabels[item.status], item.status)}<strong>${rupiah(item.amount)}</strong>${icon('chevron-right')}</a>${cancelBtn}</div>`
+    const feeText = Number(item.fee) > 0 ? `<small class="transaction-fee">Biaya/Potongan: <strong>${rupiah(item.fee)}</strong></small>` : ''
+    return `<div class="transaction-row"><a href="/dashboard/${item.kind === 'order' ? 'pesanan' : 'dompet'}/${esc(item.id)}" data-link class="row-link"><span class="feature-icon">${icon(item.kind === 'order' ? 'gamepad' : item.kind.includes('deposit') ? 'arrow-down-left' : 'arrow-up-right')}</span><span class="row-main"><strong>${esc(item.title)}</strong><small>${esc(kindLabels[item.kind])}${!staffView && item.direction === 'in' ? ' · Masuk' : ''} · ${date(item.updated)}</small>${feeText}</span>${timer}${deadline}${badge(statusLabels[item.status], item.status)}<strong>${rupiah(item.amount)}</strong>${icon('chevron-right')}</a>${cancelBtn}</div>`
   }).join('')}</div>`
 }
 
@@ -267,7 +268,7 @@ function invitedUsersPanel(snapshot) {
 }
 
 function summary(snapshot) {
-  const { actor, deals, referrals, info } = snapshot
+  const { actor, deals, referrals, info, alerts } = snapshot
   const staff = isStaff(actor)
   const merchant = actor.role === 'merchant'
   const verified = actor.kyc === 'approved'
@@ -291,10 +292,16 @@ function summary(snapshot) {
   const signupBonusAlert = !staff && actor.kyc !== 'approved' && actor.signupBonusEligible && info.signupBonus?.active
     ? promoNotice(`<strong>Promo Member Baru:</strong> Selesaikan verifikasi identitas sebelum <strong>${esc(formatPromoDate(info.signupBonus.endDate))}</strong> dan dapatkan bonus saldo <strong>${rupiah(info.signupBonus.amount)}</strong>. <a href="/dashboard/verifikasi" data-link>Verifikasi sekarang</a>.`)
     : ''
+  const displayAlerts = alerts || []
+  const activityList = displayAlerts.length
+    ? `<div class="transaction-list">${displayAlerts.slice(0, 50).map(item => `<div class="transaction-row"><span class="feature-icon">${icon(item.kind === 'message' ? 'message' : item.kind === 'account' ? 'user' : 'bell')}</span><div class="row-main"><strong>${esc(item.label)}</strong><small>${date(item.created)}</small></div></div>`).join('')}</div>${displayAlerts.length > 50 ? `<div style="margin-top:10px;text-align:right"><a href="/dashboard/aktivitas" data-link class="link-btn">Lihat selengkapnya (${displayAlerts.length} total aktivitas) ${icon('arrow-right')}</a></div>` : ''}`
+    : boxEmpty('Belum ada aktivitas', 'Riwayat aktivitas iklan, promosi, deposit, dan transaksi Anda akan muncul di sini.', 'bell')
+
   return `${summaryWallet}<div class="stats-grid">${stats.map(([label, value, glyph]) => `<article class="stat-tile"><span class="feature-icon">${icon(glyph)}</span><small>${label}</small><strong>${value}</strong></article>`).join('')}</div>
     ${signupBonusAlert}
     ${!staff && !info.cashEnabled ? notice('Transfer bank belum diaktifkan. Jangan mengirim uang ke rekening mana pun atas nama JokiHub.') : ''}
-    ${panel('Transaksi terbaru', transactionList(deals.slice(0, 8), 'pesanan', staff))}
+    ${panel('Transaksi Terbaru', transactionList(deals.slice(0, 8), 'pesanan', staff))}
+    ${panel('Aktivitas & Riwayat Terbaru', activityList)}
     ${!staff ? topReferrersPanel(snapshot) : ''}`
 }
 
@@ -669,7 +676,7 @@ function render(state) {
     layanan: listingView,
     'jasa-lain': otherListingView,
     referral: referralView,
-    aktivitas: () => panel('Notifikasi & Riwayat Aktivitas', snapshot.alerts.length ? `<div class="transaction-list">${snapshot.alerts.map(item => `<div class="transaction-row"><span class="feature-icon">${icon(item.kind === 'message' ? 'message' : 'bell')}</span><span class="row-main"><strong>${esc(item.label)}</strong><small>${date(item.created)}</small></span></div>`).join('')}</div>` : boxEmpty('Belum ada aktivitas', 'Pemberitahuan dan perubahan akun muncul di sini.', 'bell')),
+    aktivitas: () => panel('Notifikasi & Riwayat Aktivitas (Maks. 50 per halaman)', snapshot.alerts.length ? `<div class="transaction-list">${snapshot.alerts.slice(0, 50).map(item => `<div class="transaction-row"><span class="feature-icon">${icon(item.kind === 'message' ? 'message' : 'bell')}</span><span class="row-main"><strong>${esc(item.label)}</strong><small>${date(item.created)}</small></span></div>`).join('')}</div>${snapshot.alerts.length > 50 ? notice(`Menampilkan 50 aktivitas terbaru dari total ${snapshot.alerts.length} aktivitas.`) : ''}` : boxEmpty('Belum ada aktivitas', 'Pemberitahuan dan perubahan akun muncul di sini.', 'bell')),
     profil: profile,
     bantuan: ticketView,
     akun: accountsView,
