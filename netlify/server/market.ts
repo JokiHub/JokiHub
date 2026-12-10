@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { bucket, firestore, type FirestoreTx } from '../../db/index'
+import { isSqlConfigured } from '../../src/db/index.ts'
+import { getOrCreateUser } from '../../src/db/users.ts'
 import { categories, games, otherCategories } from '../../web/games.js'
 
 export interface Account {
@@ -92,6 +94,8 @@ export interface Listing {
   price: number
   durationHours: number
   active: boolean
+  bannerType?: string | null
+  bannerUpdatedAt?: string | null
   promotedAt?: string | null
   promotedUntil?: string | null
   createdAt: string
@@ -628,7 +632,13 @@ export async function createDeal(actor: Actor, data: Fields) {
         ensure(amount - fee > 0, 'Nominal setelah potongan merchant harus lebih dari 0.')
         const minMerchantAmount = depositing ? (merchant.merchantMinDeposit || 10000) : (merchant.merchantMinWithdrawal || 10000)
         ensure(amount >= minMerchantAmount, `Nominal minimal transaksi untuk merchant ini adalah Rp${new Intl.NumberFormat('id-ID').format(minMerchantAmount)}.`)
-        const targetBank = depositing ? mBanks[0] : text(data.bank, 180, 8)
+        let chosenDepositBank = mBanks[0]
+        if (depositing && typeof data.bank === 'string' && data.bank.trim()) {
+          const requestedBank = text(data.bank, 180, 8)
+          ensure(mBanks.includes(requestedBank), 'Rekening bank yang dipilih tidak tersedia pada merchant ini.')
+          chosenDepositBank = requestedBank
+        }
+        const targetBank = depositing ? chosenDepositBank : text(data.bank, 180, 8)
         const depositExpiresAt = depositing ? new Date(now.getTime() + DEPOSIT_PROOF_EXPIRY_MS).toISOString() : expiresAt
         deal = {
           id: dealId, key: requestKey, kind, status: depositing ? 'active' : 'pending',
@@ -636,7 +646,7 @@ export async function createDeal(actor: Actor, data: Fields) {
           title: `${dealNames[kind]} · ${merchant.name}`, detail: '', amount,
           holderId: depositing ? merchant.id : actor.id, beneficiaryId: depositing ? actor.id : merchant.id,
           fee, commission: 0, referrerId: null,
-          bank: targetBank, banks: depositing ? mBanks : [targetBank], phone: contact,
+          bank: targetBank, banks: [targetBank], phone: contact,
           durationHours: null, workDeadline: null,
           proofType: null, proofDigest: null, proofReviewedAt: null, bankReference: null,
           expiresAt: depositExpiresAt, createdAt: nowIso, updatedAt: nowIso,
@@ -762,7 +772,7 @@ export async function updateDeal(actor: Actor, dealId: string, data: Fields) {
       const release = ['confirm', 'verify_proof', 'release'].includes(action)
       if (action !== 'cancel' && deal.kind !== 'order') ensure(data.checked === true, 'Konfirmasi pemeriksaan mutasi bank terlebih dahulu.')
       if (deal.kind !== 'order' && release) {
-        ensure(deal.proofType && deal.bankReference, 'Bukti dan referensi bank wajib ada.')
+        ensure(deal.proofType, 'Bukti pembayaran wajib ada.')
         changes.proofReviewedAt = nowIso
       }
       settle(tx, deal, release, accountMap)
@@ -803,14 +813,15 @@ export async function sendMessage(actor: Actor, dealId: string, data: Fields) {
   })
 }
 
-export async function uploadProof(actor: Actor, dealId: string, file: File, rawReference: unknown) {
+export async function uploadProof(actor: Actor, dealId: string, file: File, rawReference?: unknown) {
   ensure(file.size > 8 && file.size <= 3 * 1024 * 1024, 'Ukuran bukti maksimal 3 MB.')
   const image = Buffer.from(await file.arrayBuffer())
   const type = image.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png' : image[0] === 255 && image[1] === 216 && image[2] === 255 ? 'image/jpeg' : null
   ensure(type, 'Gunakan gambar PNG atau JPG.')
   const digest = createHash('sha256').update(image).digest('hex')
-  const reference = text(rawReference, 90, 5).toUpperCase().replace(/\s+/g, '')
-  ensure(/^[A-Z0-9-]{5,80}$/.test(reference), 'Masukkan ID referensi unik dari mutasi bank.')
+  const rawRefStr = typeof rawReference === 'string' ? rawReference.trim() : ''
+  const reference = rawRefStr ? text(rawRefStr, 90, 5).toUpperCase().replace(/\s+/g, '') : null
+  if (reference) ensure(/^[A-Z0-9-]{5,80}$/.test(reference), 'ID referensi bank tidak valid.')
   await sweepExpiredPending()
 
   await locked(async tx => {
@@ -818,15 +829,18 @@ export async function uploadProof(actor: Actor, dealId: string, file: File, rawR
     const deal = await getDeal(dealId, current, tx)
     ensure(dealActions(deal, current).includes('proof'), 'Bukti tidak dapat dikirim pada status ini.', 409)
     const digestRef = firestore.collection('proofDigests').doc(digest)
-    const bankRef = firestore.collection('bankReferences').doc(reference)
-    const [digestSnap, bankSnap] = await Promise.all([tx.get(digestRef), tx.get(bankRef)])
-    ensure(!digestSnap.exists && !bankSnap.exists, 'Bukti atau referensi bank sudah pernah digunakan.', 409)
+    const bankRef = reference ? firestore.collection('bankReferences').doc(reference) : null
+    const [digestSnap, bankSnap] = await Promise.all([
+      tx.get(digestRef),
+      bankRef ? tx.get(bankRef) : Promise.resolve(null),
+    ])
+    ensure(!digestSnap.exists && (!bankSnap || !bankSnap.exists), 'Bukti atau referensi bank sudah pernah digunakan.', 409)
 
     await bucket().file(`payment-proofs/${deal.id}`).save(image, { resumable: false, metadata: { contentType: type } })
 
     const nowIso = new Date().toISOString()
     tx.set(digestRef, { dealId: deal.id, createdAt: nowIso })
-    tx.set(bankRef, { dealId: deal.id, createdAt: nowIso })
+    if (bankRef) tx.set(bankRef, { dealId: deal.id, createdAt: nowIso })
     tx.update(firestore.collection('transactions').doc(deal.id), {
       proofType: type, proofDigest: digest, bankReference: reference, status: 'confirmation', expiresAt: null, updatedAt: nowIso,
     })
@@ -975,6 +989,7 @@ export async function catalog() {
         activeOrders: oStat?.activeOrders ?? 0,
         maxActiveOrders: oStat?.maxActiveOrders ?? MAX_BOOSTER_ACTIVE_ORDERS,
         slotFull: oStat?.slotFull ?? false,
+        bannerUrl: row.bannerType ? `/api/listings/${row.id}/banner?v=${encodeURIComponent(row.bannerUpdatedAt || row.createdAt)}` : null,
         promoted,
         promotedUntil: promoted ? (row.promotedUntil || null) : null,
         _promotedAt: row.promotedAt || '',
@@ -1009,6 +1024,8 @@ export async function catalog() {
 }
 
 export async function saveListing(actor: Actor, data: Fields) {
+  let savedId = ''
+  let removedBanner = false
   await locked(async tx => {
     const current = await fresh(tx, actor)
     const listingType = data.listingType === 'other' ? 'other' : 'joki'
@@ -1030,7 +1047,7 @@ export async function saveListing(actor: Actor, data: Fields) {
       ensure(/^\+?[\d -]{8,23}$/.test(current.phone || '') && /^\+?[\d -]{8,23}$/.test(current.whatsapp || ''), 'Lengkapi No. HP dan WhatsApp di halaman Profil terlebih dahulu sebelum menampilkan iklan.')
     }
     const durationHours = data.durationDays != null ? integer(data.durationDays, 30, 1) * 24 : integer(data.durationHours ?? 24, 720, 1)
-    const values = {
+    const values: Partial<Listing> = {
       sellerId: actor.id,
       sellerRole: (current.role === 'merchant' ? 'merchant' : 'booster') as 'booster' | 'merchant',
       listingType: listingType as 'joki' | 'other',
@@ -1044,6 +1061,7 @@ export async function saveListing(actor: Actor, data: Fields) {
     }
     if (!data.id) {
       const ref = firestore.collection('listings').doc(randomUUID())
+      savedId = ref.id
       tx.set(ref, { id: ref.id, ...values, createdAt: new Date().toISOString() })
       tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: new Date().toISOString() })
       return
@@ -1053,8 +1071,43 @@ export async function saveListing(actor: Actor, data: Fields) {
     const existing = snap.data() as Listing | undefined
     ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
     ensure((existing.listingType === 'other' ? 'other' : 'joki') === listingType, 'Tipe layanan tidak dapat diubah.')
+    savedId = ref.id
+    if (data.removeBanner === true && existing.bannerType) {
+      values.bannerType = null
+      values.bannerUpdatedAt = null
+      removedBanner = true
+    }
     tx.update(ref, values)
     tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: new Date().toISOString() })
+  })
+  if (removedBanner && savedId) {
+    await bucket().file(`listing-banners/${savedId}`).delete({ ignoreNotFound: true }).catch(() => {})
+  }
+  invalidateOnboardCache(actor.id)
+  invalidateCatalogCache()
+  return { id: savedId }
+}
+
+export async function uploadListingBanner(actor: Actor, listingId: string, file: File) {
+  ensure(file.size > 8 && file.size <= 3 * 1024 * 1024, 'Ukuran banner maksimal 3 MB.')
+  const image = Buffer.from(await file.arrayBuffer())
+  const isPng = image.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  const isJpg = image[0] === 255 && image[1] === 216 && image[2] === 255
+  const isWebp = image.subarray(0, 4).toString('ascii') === 'RIFF' && image.subarray(8, 12).toString('ascii') === 'WEBP'
+  const type = isPng ? 'image/png' : isJpg ? 'image/jpeg' : isWebp ? 'image/webp' : null
+  ensure(type, 'Gunakan gambar banner berformat PNG, JPG, atau WEBP.')
+  await locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(!staff(current) && ['booster', 'merchant'].includes(current.role), 'Hanya penjoki atau merchant yang dapat mengunggah banner.', 403)
+    const ref = firestore.collection('listings').doc(id(listingId))
+    const snap = await tx.get(ref)
+    const existing = snap.data() as Listing | undefined
+    ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
+    ensure(existing.listingType === 'other', 'Banner kustom hanya tersedia untuk layanan Jasa Lain.')
+    await bucket().file(`listing-banners/${existing.id}`).save(image, { resumable: false, metadata: { contentType: type } })
+    const nowIso = new Date().toISOString()
+    tx.update(ref, { bannerType: type, bannerUpdatedAt: nowIso })
+    tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: nowIso })
   })
   invalidateOnboardCache(actor.id)
   invalidateCatalogCache()
@@ -1081,10 +1134,11 @@ export async function toggleListingVisibility(actor: Actor, listingId: string, a
 }
 
 export async function deleteListing(actor: Actor, listingId: string) {
+  const safeId = id(listingId)
   await locked(async tx => {
     const current = await fresh(tx, actor)
     ensure(!staff(current) && ['booster', 'merchant'].includes(current.role), 'Hanya penjoki atau merchant yang dapat mengelola layanan.', 403)
-    const ref = firestore.collection('listings').doc(id(listingId))
+    const ref = firestore.collection('listings').doc(safeId)
     const snap = await tx.get(ref)
     const existing = snap.data() as Listing | undefined
     ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
@@ -1093,6 +1147,7 @@ export async function deleteListing(actor: Actor, listingId: string) {
     tx.delete(ref)
     tx.update(firestore.collection('accounts').doc(actor.id), { lastActiveAt: new Date().toISOString() })
   })
+  await bucket().file(`listing-banners/${safeId}`).delete({ ignoreNotFound: true }).catch(() => {})
   invalidateOnboardCache(actor.id)
   invalidateCatalogCache()
 }
@@ -1104,18 +1159,16 @@ export async function promoteListing(actor: Actor, listingId: string, rawKey?: u
     ensure(!staff(current) && ['booster', 'merchant'].includes(current.role), 'Hanya penjoki atau merchant yang dapat mempromosikan iklan.', 403)
     ensure(current.kyc === 'approved', 'Verifikasi identitas disetujui terlebih dahulu sebelum mempromosikan iklan.', 403)
 
-    if (requestKey) {
-      const keyRef = firestore.collection('requestKeys').doc(`${actor.id}_promo_${requestKey}`)
-      const keySnap = await tx.get(keyRef)
-      if (keySnap.exists) return
-      tx.set(keyRef, { listingId, createdAt: new Date().toISOString() })
-    }
-
-    const config = await configuration(tx)
-    ensure(config.adPromoEnabled && config.adPromoPrice > 0 && config.adPromoDurationHours >= 1, 'Fitur promosi iklan sedang tidak aktif atau belum diatur admin.', 409)
-
+    const keyRef = requestKey ? firestore.collection('requestKeys').doc(`${actor.id}_promo_${requestKey}`) : null
     const listingRef = firestore.collection('listings').doc(id(listingId))
-    const listingSnap = await tx.get(listingRef)
+    const [keySnap, config, listingSnap] = await Promise.all([
+      keyRef ? tx.get(keyRef) : Promise.resolve(null),
+      configuration(tx),
+      tx.get(listingRef),
+    ])
+    if (keySnap?.exists) return
+
+    ensure(config.adPromoEnabled && config.adPromoPrice > 0 && config.adPromoDurationHours >= 1, 'Fitur promosi iklan sedang tidak aktif atau belum diatur admin.', 409)
     const existing = listingSnap.data() as Listing | undefined
     ensure(existing && existing.sellerId === actor.id, 'Layanan tidak ditemukan.', 404)
     const isOther = existing.listingType === 'other'
@@ -1132,6 +1185,7 @@ export async function promoteListing(actor: Actor, listingId: string, rawKey?: u
     const baseMs = Number.isFinite(prevUntilMs) && prevUntilMs > nowMs ? prevUntilMs : nowMs
     const nextUntilIso = new Date(baseMs + config.adPromoDurationHours * 3600 * 1000).toISOString()
 
+    if (keyRef) tx.set(keyRef, { listingId, createdAt: nowIso })
     tx.update(firestore.collection('accounts').doc(current.id), { available: nextAvail, lastActiveAt: nowIso })
     tx.update(listingRef, { promotedAt: nowIso, promotedUntil: nextUntilIso })
 
@@ -1168,6 +1222,9 @@ export async function onboard(identity: { id: string; email: string; name?: stri
       const ageMs = Date.now() - new Date(prev.createdAt).getTime()
       const canLateAttach = !!code && !prev.referredBy && !identity.admin && Number.isFinite(ageMs) && ageMs <= REFERRAL_GRACE_MS
       if (prev.email === identity.email && !canLateAttach) {
+        if (isSqlConfigured()) {
+          await getOrCreateUser(prev.id, prev.email, prev.name, prev.role).catch(err => console.error('Cloud SQL user sync warning:', err))
+        }
         onboardCache.set(identity.id, { account: prev, expiresAt: Date.now() + ONBOARD_CACHE_TTL_MS })
         return { ...prev, admin: identity.admin }
       }
@@ -1178,7 +1235,7 @@ export async function onboard(identity: { id: string; email: string; name?: stri
     }
     throw error
   }
-  return locked(async tx => {
+  const actorAccount = await locked(async tx => {
     const existingSnap = await tx.get(ref)
     if (existingSnap.exists) {
       const existing = existingSnap.data() as Account
@@ -1222,4 +1279,8 @@ export async function onboard(identity: { id: string; email: string; name?: stri
     onboardCache.set(identity.id, { account: created, expiresAt: Date.now() + ONBOARD_CACHE_TTL_MS })
     return { ...created, admin: identity.admin }
   })
+  if (isSqlConfigured()) {
+    await getOrCreateUser(actorAccount.id, actorAccount.email, actorAccount.name, actorAccount.role).catch(err => console.error('Cloud SQL user sync warning:', err))
+  }
+  return actorAccount
 }

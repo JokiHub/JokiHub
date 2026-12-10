@@ -326,3 +326,35 @@ dialog{background:#121a24;color:var(--ink);border:1px solid #314153;border-radiu
 @media(max-width:580px){
   :root[data-theme="light"] .global-search{background:#ffffff}
 }
+
+/* Clickable merchant card, bank choice radio list, banner preview, and summary deposit banner */
+.merchant-card-clickable{cursor:pointer;transition:border-color .18s,transform .18s,background .18s}
+.merchant-card-clickable:hover{border-color:var(--mint);transform:translateY(-2px);background:#121c28}
+.merchant-click-hint{margin-top:2px;font-size:11px;font-weight:600;color:var(--mint);display:flex;align-items:center;gap:5px}
+.bank-choice-list{display:grid;gap:8px}
+.bank-choice{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:8px;border:1px solid var(--line);background:#0c131c;cursor:pointer;transition:border-color .18s,background .18s}
+.bank-choice:hover{border-color:#3a6f5e}
+.bank-choice input[type="radio"]{width:18px;height:18px;accent-color:var(--mint);margin:0;flex:none;cursor:pointer}
+.bank-choice-info{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.bank-choice strong{font-size:13px;color:var(--ink);font-weight:600}
+.bank-choice small{font-size:11px;color:var(--muted);word-break:break-all}
+.bank-choice:has(input:checked){border-color:var(--mint);background:#122923}
+.banner-preview-box{display:grid;gap:8px;padding:8px;border-radius:8px;border:1px solid var(--line);background:#0c131c}
+.banner-preview-box img{width:100%;max-height:170px;object-fit:cover;border-radius:6px;display:block}
+.banner-preview-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted)}
+.summary-wallet-banner{padding:12px 14px}
+.summary-wallet-banner h2{font-size:28px}
+
+@media(max-width:680px){
+  .install-top-btn{display:none!important}
+  .top-actions{gap:8px}
+  .account-btn{max-width:110px;padding-inline:10px}
+}
+
+:root[data-theme="light"] .merchant-card-clickable:hover{background:#edf8f3;border-color:var(--mint)}
+:root[data-theme="light"] .bank-choice,
+:root[data-theme="light"] .banner-preview-box{background:#f7fafe;border-color:var(--line)}
+:root[data-theme="light"] .bank-choice:hover{border-color:#68bfa0}
+:root[data-theme="light"] .bank-choice:has(input:checked){border-color:var(--mint);background:#e2f6ee}
+
+

@@ -106,6 +106,7 @@ let recoverTimer
 let countdownTimer
 let expiringRefresh = false
 let lastExpiredRefreshAt = 0
+let focusMerchantsNext = false
 
 export function pause(reset = false) {
   generation++
@@ -268,12 +269,29 @@ function invitedUsersPanel(snapshot) {
 function summary(snapshot) {
   const { actor, deals, referrals, info } = snapshot
   const staff = isStaff(actor)
+  const merchant = actor.role === 'merchant'
+  const verified = actor.kyc === 'approved'
   const stats = staff ? [ ['Pesanan aktif', deals.filter(item => item.kind === 'order' && !['completed', 'cancelled'].includes(item.status)).length, 'package'], ['Banding terbuka', deals.filter(item => item.status === 'disputed').length, 'alert'], ['Transfer menunggu', deals.filter(item => item.kind !== 'order' && item.status === 'pending').length, 'wallet'] ]
     : [['Saldo tersedia', rupiah(actor.available), 'wallet'], ['Saldo ditahan', rupiah(actor.held), 'shield'], ['Komisi referral', rupiah(referrals), 'gift'], ['Jumlah referral', `${snapshot.referralCount ?? 0} orang`, 'users']]
+  const summaryWallet = !staff
+    ? `<div class="wallet-banner summary-wallet-banner">
+        <div>
+          <div class="eyebrow">// SALDO &amp; DEPOSIT</div>
+          <h2>${rupiah(actor.available)}</h2>
+          <p>${rupiah(actor.held)} sedang ditahan</p>
+        </div>
+        <div class="action-row">
+          ${info.cashEnabled && (!merchant || verified)
+            ? button('Deposit', merchant ? 'dash-deposit' : 'dash-go-merchants', 'primary', 'arrow-down-left')
+            : ''}
+          <a href="/dashboard/dompet" data-link class="btn secondary">${icon('wallet')} Dompet</a>
+        </div>
+      </div>`
+    : ''
   const signupBonusAlert = !staff && actor.kyc !== 'approved' && actor.signupBonusEligible && info.signupBonus?.active
     ? promoNotice(`<strong>Promo Member Baru:</strong> Selesaikan verifikasi identitas sebelum <strong>${esc(formatPromoDate(info.signupBonus.endDate))}</strong> dan dapatkan bonus saldo <strong>${rupiah(info.signupBonus.amount)}</strong>. <a href="/dashboard/verifikasi" data-link>Verifikasi sekarang</a>.`)
     : ''
-  return `<div class="stats-grid">${stats.map(([label, value, glyph]) => `<article class="stat-tile"><span class="feature-icon">${icon(glyph)}</span><small>${label}</small><strong>${value}</strong></article>`).join('')}</div>
+  return `${summaryWallet}<div class="stats-grid">${stats.map(([label, value, glyph]) => `<article class="stat-tile"><span class="feature-icon">${icon(glyph)}</span><small>${label}</small><strong>${value}</strong></article>`).join('')}</div>
     ${signupBonusAlert}
     ${!staff && !info.cashEnabled ? notice('Transfer bank belum diaktifkan. Jangan mengirim uang ke rekening mana pun atas nama JokiHub.') : ''}
     ${panel('Transaksi terbaru', transactionList(deals.slice(0, 8), 'pesanan', staff))}
@@ -355,7 +373,7 @@ function merchantCardHtml(m, cashEnabled) {
   const depoFee = m.depositFeeBps ? `${(m.depositFeeBps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
   const wdFee = m.withdrawalFeeBps ? `${(m.withdrawalFeeBps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
   const bankCount = normalizeClientBanks(m.banks).length
-  return `<article class="merchant-card">
+  return `<article class="merchant-card merchant-card-clickable" data-action="dash-merchant-select:${esc(m.id)}">
     <div class="merchant-card-head">
       <div>
         <strong>${esc(m.name)}</strong>
@@ -374,8 +392,9 @@ function merchantCardHtml(m, cashEnabled) {
       <span>Min. WD <strong>${rupiah(m.merchantMinWithdrawal || 10000)}</strong></span>
       ${bankCount ? `<span>Opsi Bank <strong>${esc(bankCount)} rekening</strong></span>` : ''}
     </div>
-    ${merchantContactLinks(m)}
-    ${cashEnabled ? `<div class="action-row">${button('Deposit via Merchant', `dash-deposit:${esc(m.id)}`, 'primary compact', 'arrow-down-left')}</div>` : ''}
+    <div class="action-row">
+      ${button(cashEnabled ? 'Pilih Merchant & Deposit' : 'Lihat Detail & Kontak', `dash-merchant-select:${esc(m.id)}`, 'primary compact', cashEnabled ? 'arrow-down-left' : 'chevron-right')}
+    </div>
   </article>`
 }
 
@@ -429,9 +448,9 @@ function wallet(snapshot) {
   const merchant = actor.role === 'merchant'
   const verified = actor.kyc === 'approved'
   const merchantSection = !merchant
-    ? panel('Merchant Terdaftar', merchants.length ? `<div class="merchant-grid">${merchants.map(m => merchantCardHtml(m, info.cashEnabled)).join('')}</div>` : boxEmpty('Belum ada merchant terdaftar', 'Daftar merchant yang aktif dan terverifikasi akan muncul di sini.', 'users'), 'Pilih merchant yang sedang Online. Saat mengajukan deposit, rekening bank dan kontak merchant serta form upload bukti langsung tersedia tanpa menunggu persetujuan awal.')
+    ? `<div id="merchant-directory">${panel('Daftar Merchant', merchants.length ? `<div class="merchant-grid">${merchants.map(m => merchantCardHtml(m, info.cashEnabled)).join('')}</div>` : boxEmpty('Belum ada merchant terdaftar', 'Daftar merchant yang aktif dan terverifikasi akan muncul di sini.', 'users'), 'Klik salah satu merchant untuk melihat kontak yang bisa dihubungi, memilih rekening bank tujuan, dan mengisi nominal deposit.')}</div>`
     : merchantAdPanel(snapshot)
-  return `<div class="wallet-banner"><div><div class="eyebrow">// DOMPET JOKIHUB</div><h2>${rupiah(actor.available)}</h2><p>${rupiah(actor.held)} sedang ditahan</p></div><div>${info.cashEnabled && (!merchant || verified) ? button('Deposit', 'dash-deposit', 'primary', 'arrow-down-left') : ''}${info.cashEnabled && verified ? button('Penarikan', 'dash-withdrawal', 'secondary', 'arrow-up-right') : ''}</div></div>
+  return `<div class="wallet-banner"><div><div class="eyebrow">// DOMPET JOKIHUB</div><h2>${rupiah(actor.available)}</h2><p>${rupiah(actor.held)} sedang ditahan</p></div><div>${info.cashEnabled && verified ? button('Penarikan', 'dash-withdrawal', 'secondary', 'arrow-up-right') : ''}</div></div>
     ${!info.cashEnabled ? notice('Transfer bank belum diaktifkan oleh admin.') : ''}${!verified ? notice(`${merchant ? 'Verifikasi identitas diperlukan untuk deposit dan penarikan merchant.' : 'Verifikasi identitas diperlukan untuk menarik saldo.'} <a href="/dashboard/verifikasi" data-link>Buka verifikasi</a>.`) : ''}
     ${merchantSection}
     ${panel(merchant ? 'Riwayat transfer dan permintaan merchant' : 'Riwayat dompet', transactionList(deals.filter(item => item.kind !== 'order'), 'dompet'), merchant ? 'Permintaan saldo merchant diproses oleh admin. Permintaan pemain yang masuk dapat ditinjau di daftar ini.' : 'Deposit dan penarikan diproses melalui merchant yang terdaftar.')}`
@@ -448,7 +467,7 @@ function dealView(state) {
   const openTransfer = deal.canPay
     ? notice(isDepositActiveUnpaid
       ? 'Rekening tujuan dan kontak merchant sudah aktif. Silakan transfer sesuai nominal, lalu klik Upload Bukti Transfer di bawah agar merchant dapat memeriksa dan menekan Konfirmasi Selesai.'
-      : 'Periksa nominal dan rekening tujuan. Transfer dilakukan di luar situs. Jangan mentransfer ulang jika transaksi bank sudah berhasil; unggah bukti dan ID referensi mutasi yang sama.')
+      : 'Periksa nominal dan rekening tujuan. Transfer dilakukan di luar situs. Jangan mentransfer ulang jika transaksi bank sudah berhasil; unggah foto bukti transfer.')
     : ''
   const showExpiryBanner = deal.expiresAt && (deal.status === 'pending' || isDepositActiveUnpaid)
   const pendingCountdown = showExpiryBanner
@@ -555,7 +574,7 @@ function otherListingView(snapshot) {
   return panel('Kelola Jasa Lain (Penjoki & Merchant)', `${promoBanner}${notice('Layanan Jasa Lain tampil di halaman khusus Jasa Lain (/jasa-lain), terpisah dari Layanan Joki, dan dapat diisi oleh Penjoki maupun Merchant. Iklan otomatis disembunyikan jika akun tidak aktif 7 hari.')}<div class="action-row">${actor.kyc !== 'approved' ? notice('Verifikasi identitas disetujui terlebih dahulu sebelum memasang Jasa Lain.') : button('Pasang Jasa Lain', 'dash-listing-new:other', 'primary', 'plus')}<a href="/jasa-lain" data-link class="btn secondary">${icon('external')} Lihat Halaman Jasa Lain</a></div><div class="transaction-list">${otherListings.length ? otherListings.map(item => {
     const isPromoted = !!item.promotedUntil && new Date(item.promotedUntil).getTime() > nowMs
     const canPromote = !!adPromo?.available && actor.kyc === 'approved' && item.active
-    return `<div class="transaction-row listing-row"><span class="feature-icon">${icon('briefcase')}</span><div class="row-main"><strong>${esc(item.title)}</strong><small>${esc(item.category)} · ${rupiah(item.price)} · ${esc(formatDuration(item.durationHours || 24))}${isPromoted ? ` · Promosi aktif s/d ${esc(date(item.promotedUntil))}` : ''}</small></div>${isPromoted ? badge('Dipromosikan', 'promoted') : ''}${badge(item.active ? 'Ditampilkan' : 'Disembunyikan', item.active ? 'completed' : 'pending')}<div class="listing-actions">${canPromote ? button(isPromoted ? 'Perpanjang Promosi' : 'Promosikan', `dash-listing-promote:${esc(item.id)}`, isPromoted ? 'secondary compact' : 'primary compact', 'sparkles') : ''}${item.active ? button('Sembunyikan', `dash-listing-hide:${esc(item.id)}`, 'secondary compact') : button('Tampilkan', `dash-listing-show:${esc(item.id)}`, 'primary compact')}${button('Edit', `dash-listing:${esc(item.id)}`, 'secondary compact')}${button('Hapus', `dash-listing-delete:${esc(item.id)}`, 'danger compact')}</div></div>`
+    return `<div class="transaction-row listing-row"><span class="feature-icon">${icon('briefcase')}</span><div class="row-main"><strong>${esc(item.title)}</strong><small>${esc(item.category)} · ${rupiah(item.price)} · ${esc(formatDuration(item.durationHours || 24))}${item.hasBanner ? ' · Banner Pribadi' : ''}${isPromoted ? ` · Promosi aktif s/d ${esc(date(item.promotedUntil))}` : ''}</small></div>${isPromoted ? badge('Dipromosikan', 'promoted') : ''}${badge(item.active ? 'Ditampilkan' : 'Disembunyikan', item.active ? 'completed' : 'pending')}<div class="listing-actions">${canPromote ? button(isPromoted ? 'Perpanjang Promosi' : 'Promosikan', `dash-listing-promote:${esc(item.id)}`, isPromoted ? 'secondary compact' : 'primary compact', 'sparkles') : ''}${item.active ? button('Sembunyikan', `dash-listing-hide:${esc(item.id)}`, 'secondary compact') : button('Tampilkan', `dash-listing-show:${esc(item.id)}`, 'primary compact')}${button('Edit', `dash-listing:${esc(item.id)}`, 'secondary compact')}${button('Hapus', `dash-listing-delete:${esc(item.id)}`, 'danger compact')}</div></div>`
   }).join('') : boxEmpty('Belum ada Jasa Lain', 'Penjoki dan Merchant dapat menawarkan desain, editing, top up, atau jasa digital di sini.', 'briefcase')}</div>`)
 }
 
@@ -703,6 +722,10 @@ function render(state) {
       merchantFields.hidden = roleSelect.value !== 'merchant'
     })
   }
+  if (activeTab === 'dompet' && focusMerchantsNext) {
+    focusMerchantsNext = false
+    requestAnimationFrame(() => viewer.querySelector('#merchant-directory')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+  }
 }
 
 async function save(state, path, data, message) {
@@ -748,32 +771,110 @@ async function showIdentity(state, accountId, trigger) {
   } finally { trigger.disabled = false }
 }
 
+function merchantSelectDepositModal(state, merchantId) {
+  const { actor, merchants, info } = state.snapshot
+  const selected = merchants.find(m => m.id === merchantId)
+  if (!selected) {
+    toast('Merchant tidak ditemukan.')
+    return
+  }
+  const mBanks = normalizeClientBanks(selected.banks)
+  const depoFee = selected.depositFeeBps ? `${(selected.depositFeeBps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
+  const wdFee = selected.withdrawalFeeBps ? `${(selected.withdrawalFeeBps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
+  const minAmount = Math.max(10000, selected.merchantMinDeposit || 10000)
+  const key = crypto.randomUUID()
+  const contactChips = merchantContactLinks(selected)
+  const merchantHeaderHtml = `<div class="merchant-selected-info">
+    <div class="merchant-card-head">
+      <div><strong>${esc(selected.name)}</strong>${selected.bio ? `<p>${esc(selected.bio)}</p>` : ''}</div>
+      ${presenceBadge(!!selected.online)}
+    </div>
+    <div class="merchant-saldo-bar"><span>${icon('wallet')} Saldo Merchant Tersedia</span><strong>${rupiah(selected.available || 0)}</strong></div>
+    <div class="merchant-meta"><span>Potongan Depo <strong>${esc(depoFee)}</strong></span><span>Potongan WD <strong>${esc(wdFee)}</strong></span><span>Min. Deposit <strong>${rupiah(minAmount)}</strong></span></div>
+    <div class="service-contact-box"><strong>${icon('message')} Kontak Merchant yang Bisa Dihubungi</strong>${contactChips || '<p>Merchant belum mencantumkan kontak langsung. Gunakan chat transaksi setelah permintaan dibuat.</p>'}</div>
+    ${!selected.online ? notice('Merchant ini sedang Offline. Konfirmasi selesai setelah transfer mungkin memerlukan waktu lebih lama.') : ''}
+  </div>`
+
+  if (!info.cashEnabled) {
+    modal(`Merchant · ${selected.name}`, `${merchantHeaderHtml}${notice('Transfer bank belum diaktifkan oleh admin saat ini.')}`, 'DETAIL MERCHANT')
+    return
+  }
+  if (!mBanks.length) {
+    modal(`Deposit via ${selected.name}`, `${merchantHeaderHtml}${notice('Merchant ini belum memiliki rekening bank tujuan.')}`, 'DEPOSIT VIA MERCHANT')
+    return
+  }
+
+  const bankChoicesHtml = `<div class="field">
+    <span>Pilih Rekening Bank Tujuan Merchant</span>
+    <div class="bank-choice-list">
+      ${mBanks.map((bankStr, idx) => `<label class="bank-choice"><input type="radio" name="bank" value="${esc(bankStr)}" ${idx === 0 ? 'checked' : ''} required><div class="bank-choice-info"><strong>Rekening ${idx + 1}</strong><small>${esc(bankStr)}</small></div></label>`).join('')}
+    </div>
+  </div>`
+
+  const depositForm = form('merchant-deposit', `${merchantHeaderHtml}${bankChoicesHtml}${field('Nominal Deposit (Rp)', input('amount', { type: 'number', min: minAmount, max: 100000000, step: '1', placeholder: `Minimal ${minAmount}` }))}<div class="callout rate-preview" id="cash-preview" hidden></div>${field('Nomor HP yang dapat dihubungi', input('phone', { type: 'tel', value: actor.phone, length: 24 }))}${notice('Setelah menekan Lanjutkan Upload Bukti, rekening yang Anda pilih dan formulir unggah bukti transfer langsung siap digunakan.')}`, 'Lanjutkan ke Upload Bukti')
+
+  const element = modal(`Deposit via ${selected.name}`, depositForm, 'DEPOSIT VIA MERCHANT')
+  const preview = element.querySelector('#cash-preview')
+  const amountInput = element.querySelector('input[name="amount"]')
+  const updatePreview = () => {
+    const amount = Number(amountInput.value || 0)
+    if (amount < minAmount) { preview.hidden = true; return }
+    const bps = selected.depositFeeBps || 0
+    const fee = Math.floor(amount * bps / 10000)
+    const net = amount - fee
+    const insufficientMerchantSaldo = net > (selected.available || 0)
+    preview.hidden = false
+    preview.classList.toggle('warn', insufficientMerchantSaldo)
+    preview.textContent = `Transfer ${rupiah(amount)} → Saldo diterima ${rupiah(net)} (Potongan merchant ${(bps / 100).toLocaleString('id-ID')}% · ${rupiah(fee)})${insufficientMerchantSaldo ? ` · Saldo merchant (${rupiah(selected.available || 0)}) tidak mencukupi` : ''}`
+  }
+  amountInput.addEventListener('input', updatePreview)
+  bindForms(element, {
+    'merchant-deposit': async data => {
+      const result = await api('transactions', {
+        key,
+        kind: 'deposit',
+        merchantId: selected.id,
+        bank: data.bank,
+        amount: Number(data.amount),
+        phone: data.phone,
+      })
+      element.close()
+      toast('Silakan transfer ke rekening merchant yang dipilih lalu unggah bukti transfer.')
+      state.context.navigate(`/dashboard/dompet/${result.id}`)
+    },
+  })
+}
+
 function cashForm(state, op, preselectId = '') {
   const { actor, merchants, info } = state.snapshot
   const merchant = actor.role === 'merchant'
   const depositing = op === 'deposit'
+  if (!merchant && depositing) {
+    if (preselectId) {
+      merchantSelectDepositModal(state, preselectId)
+    } else {
+      focusMerchantsNext = true
+      state.context.navigate('/dashboard/dompet')
+    }
+    return
+  }
   const kind = merchant ? `merchant_${op}` : op
   const minAmount = kind === 'merchant_deposit' ? Math.max(1000, info.merchantMinDeposit || 10000) : 10000
   const key = crypto.randomUUID()
   const sortedMerchants = [...merchants].sort((a, b) => Number(b.online) - Number(a.online))
   const initialId = preselectId && sortedMerchants.some(m => m.id === preselectId) ? preselectId : (sortedMerchants[0]?.id || '')
   const merchantOptions = sortedMerchants.map(item => {
-    const bps = depositing ? (item.depositFeeBps || 0) : (item.withdrawalFeeBps || 0)
-    const minimum = depositing ? (item.merchantMinDeposit || 10000) : (item.merchantMinWithdrawal || 10000)
-    const rateLabel = bps ? `Potongan ${depositing ? 'Depo' : 'WD'} ${(bps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
-    return [item.id, `[${item.online ? 'Online' : 'Offline'}] ${item.name} · Saldo ${rupiah(item.available || 0)} · Min ${rupiah(minimum)} · ${rateLabel}`]
+    const bps = item.withdrawalFeeBps || 0
+    const minimum = item.merchantMinWithdrawal || 10000
+    const rateLabel = bps ? `Potongan WD ${(bps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
+    return [item.id, `[${item.online ? 'Online' : 'Offline'}] ${item.name} · Min ${rupiah(minimum)} · ${rateLabel}`]
   })
   const adminContactMarkup = merchant && depositing ? adminContactBox(info.adminContact, true) : ''
   const actorBanks = normalizeClientBanks(actor.banks, actor.bank)
-  const bankInputHtml = (merchant || !depositing)
-    ? bankSelectorField(depositing ? 'Rekening asal' : 'Rekening tujuan', actorBanks, actor.bank)
-    : ''
-  const flowNote = !merchant && depositing
-    ? notice('Setelah mengirim permintaan, rekening tujuan dan kontak merchant serta formulir Upload Bukti langsung tersedia tanpa menunggu merchant klik konfirmasi.')
-    : notice('Jangan transfer sebelum pihak terkait menerima permintaan. Pembayaran dilakukan secara manual melalui bank.')
+  const bankInputHtml = bankSelectorField(depositing ? 'Rekening asal' : 'Rekening tujuan', actorBanks, actor.bank)
   const detail = !merchant && !sortedMerchants.length
     ? boxEmpty('Belum ada merchant terdaftar', 'Pilih kembali setelah merchant memublikasikan iklannya.', 'wallet')
-    : form('cash', `${adminContactMarkup}${!merchant ? `${field('Merchant terdaftar', select('merchantId', merchantOptions, initialId))}<div class="merchant-selected-info" id="merchant-selected-info"></div>` : ''}${field('Jumlah (Rp)', input('amount', { type: 'number', min: minAmount, max: 100000000, step: '1', placeholder: `Minimal ${minAmount}` }), kind === 'merchant_deposit' ? `Batas minimal deposit merchant: ${rupiah(minAmount)}.` : '')}<div class="callout rate-preview" id="cash-preview" hidden></div>${bankInputHtml}${field('Nomor HP yang dapat dihubungi', input('phone', { type: 'tel', value: actor.phone, length: 24 }))}${flowNote}`, depositing && !merchant ? 'Lanjutkan ke Rekening & Upload Bukti' : 'Buat Permintaan')
+    : form('cash', `${adminContactMarkup}${!merchant ? `${field('Merchant terdaftar', select('merchantId', merchantOptions, initialId))}<div class="merchant-selected-info" id="merchant-selected-info"></div>` : ''}${field('Jumlah (Rp)', input('amount', { type: 'number', min: minAmount, max: 100000000, step: '1', placeholder: `Minimal ${minAmount}` }), kind === 'merchant_deposit' ? `Batas minimal deposit merchant: ${rupiah(minAmount)}.` : '')}<div class="callout rate-preview" id="cash-preview" hidden></div>${bankInputHtml}${field('Nomor HP yang dapat dihubungi', input('phone', { type: 'tel', value: actor.phone, length: 24 }))}${notice('Jangan transfer sebelum pihak terkait menerima permintaan. Pembayaran dilakukan secara manual melalui bank.')}`, 'Buat Permintaan')
   const element = modal(kindLabels[kind], detail, 'DOMPET JOKIHUB')
   const presetSelect = element.querySelector('[data-bank-preset]')
   const bankTextInput = element.querySelector('input[name="bank"]')
@@ -796,30 +897,23 @@ function cashForm(state, op, preselectId = '') {
       const amount = Number(amountInput.value || 0)
       const selected = sortedMerchants.find(m => m.id === merchantSelect.value)
       if (selected && infoBox) {
-        const depoFee = selected.depositFeeBps ? `${(selected.depositFeeBps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
         const wdFee = selected.withdrawalFeeBps ? `${(selected.withdrawalFeeBps / 100).toLocaleString('id-ID')}%` : 'Tanpa potongan'
-        const mBanks = normalizeClientBanks(selected.banks)
         infoBox.innerHTML = `<div class="merchant-card-head"><strong>${esc(selected.name)}</strong>${presenceBadge(!!selected.online)}</div>
           ${selected.bio ? `<p>${esc(selected.bio)}</p>` : ''}
-          <div class="merchant-saldo-bar"><span>${icon('wallet')} Saldo Merchant Tersedia</span><strong>${rupiah(selected.available || 0)}</strong></div>
-          <div class="merchant-meta"><span>Potongan Depo <strong>${esc(depoFee)}</strong></span><span>Potongan WD <strong>${esc(wdFee)}</strong></span><span>Min. Depo <strong>${rupiah(selected.merchantMinDeposit || 10000)}</strong></span></div>
-          ${mBanks.length ? `<div class="merchant-banks-preview"><strong>Rekening Merchant (${mBanks.length})</strong>${bankListHtml(mBanks)}</div>` : ''}
+          <div class="merchant-meta"><span>Potongan WD <strong>${esc(wdFee)}</strong></span><span>Min. WD <strong>${rupiah(selected.merchantMinWithdrawal || 10000)}</strong></span></div>
           ${merchantContactLinks(selected)}
-          ${!selected.online ? notice('Merchant ini sedang Offline. Konfirmasi selesai setelah transfer mungkin memerlukan waktu lebih lama.') : ''}`
+          ${!selected.online ? notice('Merchant ini sedang Offline. Konfirmasi permintaan mungkin memerlukan waktu lebih lama.') : ''}`
       }
-      const minimum = depositing ? (selected?.merchantMinDeposit || 10000) : (selected?.merchantMinWithdrawal || 10000)
+      const minimum = selected?.merchantMinWithdrawal || 10000
       amountInput.min = minimum
       amountInput.placeholder = `Minimal ${minimum}`
       if (!selected || amount < minimum) { preview.hidden = true; return }
-      const bps = depositing ? (selected.depositFeeBps || 0) : (selected.withdrawalFeeBps || 0)
+      const bps = selected.withdrawalFeeBps || 0
       const fee = Math.floor(amount * bps / 10000)
       const net = amount - fee
-      const insufficientMerchantSaldo = depositing && net > (selected.available || 0)
       preview.hidden = false
-      preview.classList.toggle('warn', insufficientMerchantSaldo)
-      preview.textContent = depositing
-        ? `Transfer ${rupiah(amount)} → Saldo diterima ${rupiah(net)} (Potongan merchant ${(bps / 100).toLocaleString('id-ID')}% · ${rupiah(fee)})${insufficientMerchantSaldo ? ` · Saldo merchant (${rupiah(selected.available || 0)}) tidak mencukupi` : ''}`
-        : `Saldo ditarik ${rupiah(amount)} → Dana ditransfer ${rupiah(net)} (Potongan merchant ${(bps / 100).toLocaleString('id-ID')}% · ${rupiah(fee)})`
+      preview.classList.remove('warn')
+      preview.textContent = `Saldo ditarik ${rupiah(amount)} → Dana ditransfer ${rupiah(net)} (Potongan merchant ${(bps / 100).toLocaleString('id-ID')}% · ${rupiah(fee)})`
     }
     amountInput.addEventListener('input', updatePreview)
     merchantSelect.addEventListener('change', updatePreview)
@@ -828,7 +922,7 @@ function cashForm(state, op, preselectId = '') {
   bindForms(element, { cash: async data => {
     const result = await api('transactions', { ...data, key, kind, amount: Number(data.amount) })
     element.close()
-    toast(!merchant && depositing ? 'Silakan transfer ke rekening merchant lalu unggah bukti transfer.' : 'Permintaan tercatat. Tunggu konfirmasi pihak terkait.')
+    toast('Permintaan tercatat. Tunggu konfirmasi pihak terkait.')
     state.context.navigate(`/dashboard/dompet/${result.id}`)
   } })
 }
@@ -841,9 +935,71 @@ function listingForm(state, listingId, forcedType = 'joki') {
   const categorySelect = isOther
     ? field('Kategori Jasa Lain', select('category', otherCategories.map(category => [category, category]), value.category))
     : `${field('Game', select('game', games.map(game => [game.id, game.name]), value.game))}${field('Kategori', select('category', categories.map(category => [category, category]), value.category))}`
+  const existingBannerPreview = isOther && value.bannerUrl
+    ? `<div class="banner-preview-box"><img src="${esc(value.bannerUrl)}" alt="Banner saat ini">${checkbox('removeBanner', 'Hapus banner pribadi saat ini', false)}</div>`
+    : ''
+  const bannerUploadField = isOther
+    ? `<div class="field">
+        <span>Banner Iklan Pribadi (Opsional)</span>
+        ${existingBannerPreview}
+        <div class="banner-preview-box" id="banner-new-preview" hidden><img alt="Pratinjau banner baru"></div>
+        <input name="banner" type="file" accept="image/png,image/jpeg,image/webp">
+        <small>Unggah gambar PNG, JPG, atau WEBP maksimal 3 MB untuk tampil sebagai banner utama iklan Jasa Lain Anda.</small>
+      </div>`
+    : ''
   const titleText = listingId ? (isOther ? 'Edit Jasa Lain' : 'Edit Layanan') : (isOther ? 'Pasang Jasa Lain' : 'Pasang Jasa Joki')
-  const element = modal(titleText, form('listing', `${profileContactStatusBox(actor)}${categorySelect}${field('Judul', input('title', { value: value.title, length: 80, placeholder: isOther ? 'Contoh: Desain Logo Tim Esports & Banner' : '' }))}${field('Deskripsi', textarea('description', value.description, isOther ? 'Jelaskan cakupan pekerjaan, revisi, dan ketentuan layanan.' : ''))}${field('Harga (Rp)', input('price', { type: 'number', min: 1000, max: 100000000, step: '1', value: value.price }))}${field('Estimasi durasi pengerjaan (hari)', input('durationDays', { type: 'number', min: 1, max: 30, step: '1', value: Math.max(1, Math.round((value.durationHours || 24) / 24)) }), 'Masukkan jumlah hari, misalnya 2 atau 3 hari (1–30 hari).')}${checkbox('active', 'Tampilkan iklan jasa ini setelah akun terverifikasi & kontak Profil lengkap', value.active ?? true)}`, 'Simpan Layanan'))
-  bindForms(element, { listing: async data => save(state, 'listings', { ...data, id: listingId || undefined, listingType, price: Number(data.price), durationDays: Number(data.durationDays || 1), active: data.active === 'on' }, 'Layanan disimpan.') })
+  const element = modal(titleText, form('listing', `${profileContactStatusBox(actor)}${categorySelect}${bannerUploadField}${field('Judul', input('title', { value: value.title, length: 80, placeholder: isOther ? 'Contoh: Desain Logo Tim Esports & Banner' : '' }))}${field('Deskripsi', textarea('description', value.description, isOther ? 'Jelaskan cakupan pekerjaan, revisi, dan ketentuan layanan.' : ''))}${field('Harga (Rp)', input('price', { type: 'number', min: 1000, max: 100000000, step: '1', value: value.price }))}${field('Estimasi durasi pengerjaan (hari)', input('durationDays', { type: 'number', min: 1, max: 30, step: '1', value: Math.max(1, Math.round((value.durationHours || 24) / 24)) }), 'Masukkan jumlah hari, misalnya 2 atau 3 hari (1–30 hari).')}${checkbox('active', 'Tampilkan iklan jasa ini setelah akun terverifikasi & kontak Profil lengkap', value.active ?? true)}`, 'Simpan Layanan'))
+  if (isOther) {
+    const fileInput = element.querySelector('input[name="banner"]')
+    const previewWrap = element.querySelector('#banner-new-preview')
+    const previewImg = previewWrap?.querySelector('img')
+    let previewUrl = null
+    if (fileInput && previewWrap && previewImg) {
+      fileInput.addEventListener('change', () => {
+        if (previewUrl) URL.revokeObjectURL(previewUrl)
+        previewUrl = null
+        const file = fileInput.files?.[0]
+        if (file && file.size > 0) {
+          previewUrl = URL.createObjectURL(file)
+          previewImg.src = previewUrl
+          previewWrap.hidden = false
+        } else {
+          previewWrap.hidden = true
+          previewImg.removeAttribute('src')
+        }
+      })
+      element.addEventListener('close', () => {
+        if (previewUrl) URL.revokeObjectURL(previewUrl)
+      }, { once: true })
+    }
+  }
+  bindForms(element, {
+    listing: async (data, formData) => {
+      const bannerFile = isOther ? formData.get('banner') : null
+      const hasNewBanner = bannerFile instanceof File && bannerFile.size > 0
+      if (hasNewBanner && bannerFile.size > 3 * 1024 * 1024) {
+        throw new Error('Ukuran banner maksimal 3 MB.')
+      }
+      const { banner: _ignored, ...payload } = data
+      const saved = await api('listings', {
+        ...payload,
+        id: listingId || undefined,
+        listingType,
+        price: Number(data.price),
+        durationDays: Number(data.durationDays || 1),
+        active: data.active === 'on',
+        removeBanner: data.removeBanner === 'on',
+      })
+      if (hasNewBanner && saved?.id) {
+        const uploadData = new FormData()
+        uploadData.append('banner', bannerFile)
+        await api(`listings/${encodeURIComponent(saved.id)}/banner`, uploadData)
+      }
+      document.querySelector('#modal').close()
+      toast('Layanan disimpan.')
+      if (active === state) { await load(state); render(state) }
+    },
+  })
 }
 
 function promoteListingForm(state, listingId) {
@@ -898,7 +1054,7 @@ function confirmDealAction(state, dealId, action) {
   const deal = state.deal?.id === dealId ? state.deal : state.snapshot.deals.find(item => item.id === dealId)
   if (!deal) return
   const requireBank = deal.kind !== 'order' && ['verify_proof', 'refund', 'release'].includes(action)
-  const explanatory = { accept: deal.kind === 'order' ? 'Konfirmasi bahwa kamu siap mengerjakan pesanan ini.' : 'Konfirmasi agar pengirim dapat melanjutkan ke transfer bank.', confirm: 'Saldo yang ditahan akan dilepas kepada penyedia jasa. Konfirmasi hanya jika hasil sudah sesuai.', finish: 'Pemain akan diminta memeriksa dan mengonfirmasi hasil layanan.', cancel: 'Pesanan/permintaan belum diproses. Saldo yang ditahan akan dikembalikan kepada pemilik saldo.', refund: 'Saldo yang ditahan dikembalikan. Untuk transfer bank, selesaikan rekonsiliasi di luar situs dahulu.', release: 'Saldo dituntaskan ke penerima. Pastikan dasar keputusan tercatat.', verify_proof: 'Buka bukti transfer dan cocokkan referensi, rekening, dan nominal dengan mutasi bank Anda. Jika sesuai, klik Konfirmasi Selesai untuk meneruskan saldo.', dispute: 'Saldo tetap ditahan sampai staf meninjau banding.' }
+  const explanatory = { accept: deal.kind === 'order' ? 'Konfirmasi bahwa kamu siap mengerjakan pesanan ini.' : 'Konfirmasi agar pengirim dapat melanjutkan ke transfer bank.', confirm: 'Saldo yang ditahan akan dilepas kepada penyedia jasa. Konfirmasi hanya jika hasil sudah sesuai.', finish: 'Pemain akan diminta memeriksa dan mengonfirmasi hasil layanan.', cancel: 'Pesanan/permintaan belum diproses. Saldo yang ditahan akan dikembalikan kepada pemilik saldo.', refund: 'Saldo yang ditahan dikembalikan. Untuk transfer bank, selesaikan rekonsiliasi di luar situs dahulu.', release: 'Saldo dituntaskan ke penerima. Pastikan dasar keputusan tercatat.', verify_proof: 'Buka bukti transfer dan cocokkan rekening tujuan serta nominal dengan mutasi bank Anda. Jika sesuai, klik Konfirmasi Selesai untuk meneruskan saldo.', dispute: 'Saldo tetap ditahan sampai staf meninjau banding.' }
   const details = `${explanatory[action] ? notice(explanatory[action]) : ''}${review ? field('Rating', select('rating', [[5, '5 — Sangat baik'], [4, '4 — Baik'], [3, '3 — Cukup'], [2, '2 — Kurang'], [1, '1 — Buruk']], 5)) : ''}${['refund', 'release', 'dispute', 'review'].includes(action) ? field(review ? 'Ulasan' : 'Alasan', textarea('body')) : ''}${requireBank ? checkbox('checked', 'Saya sudah memeriksa mutasi bank dan menyelesaikan rekonsiliasi yang diperlukan.', false, true) : ''}`
   const element = modal(actionLabels[action], form('action', details, actionLabels[action]), 'KONFIRMASI TRANSAKSI')
   bindForms(element, { action: async data => save(state, `transactions/${deal.id}`, { ...data, action, checked: data.checked === 'on', ...(review ? { rating: Number(data.rating) } : {}) }, 'Transaksi diperbarui.') })
@@ -908,7 +1064,7 @@ function dealAction(state, action) {
   const { deal } = state
   if (!deal?.actions.includes(action)) return
   if (action === 'proof') {
-    const element = modal(actionLabels[action], form('proof', `${field('ID referensi mutasi bank', input('reference', { length: 80 }))}${field('Bukti transfer', '<input type="file" name="proof" accept="image/png,image/jpeg" required>', 'PNG atau JPG, maksimal 3 MB.')}${checkbox('sent', 'Transfer sudah berhasil dan nominal sesuai permintaan ini.', false, true)}`, 'Kirim Bukti'))
+    const element = modal(actionLabels[action], form('proof', `${field('Bukti transfer', '<input type="file" name="proof" accept="image/png,image/jpeg" required>', 'PNG atau JPG, maksimal 3 MB.')}${checkbox('sent', 'Transfer sudah berhasil dan nominal sesuai permintaan ini.', false, true)}`, 'Kirim Bukti'))
     bindForms(element, { proof: async (_, data) => save(state, `transactions/${deal.id}/proof`, data, 'Bukti dikirim. Menunggu pemeriksaan merchant.') })
     return
   }
@@ -961,6 +1117,12 @@ document.addEventListener('click', async event => {
   if (!element || !state) return
   const [action, param] = element.dataset.action.split(':')
   try {
+    if (action === 'dash-go-merchants') {
+      focusMerchantsNext = true
+      state.context.navigate('/dashboard/dompet')
+      return
+    }
+    if (action === 'dash-merchant-select') { merchantSelectDepositModal(state, param); return }
     if (action === 'dash-deposit' || action === 'dash-withdrawal') cashForm(state, action.slice(5), param)
     if (action === 'dash-listing-new') listingForm(state, null, param === 'other' ? 'other' : 'joki')
     if (action === 'dash-listing') listingForm(state, param)

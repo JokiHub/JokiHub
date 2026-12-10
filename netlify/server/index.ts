@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 export interface Config { path: string }
 export interface Context { deploy?: { context?: string } }
+import firebaseConfig from '../../firebase-applet-config.json'
 import { adminAuth, bucket, firestore } from '../../db/index'
 import {
   type Account, ACTIVE_ORDER_STATUSES, type Actor, MAX_BOOSTER_ACTIVE_ORDERS, type MarketSettings, Problem,
@@ -11,7 +12,7 @@ import {
   isAccountInactiveTooLong, isAccountOnline, isFirestoreQuotaError, isFirestoreSetupError, isListingPromoted,
   isMissingIndexError, locked, normalizeBanks, onboard, payerFor, promoteListing, saveListing, sendMessage,
   settingsBanks, slugify, staff, sweepExpiredPending, text, toggleListingVisibility, uidPattern, updateDeal,
-  uploadProof, type Deal, type Listing,
+  uploadListingBanner, uploadProof, type Deal, type Listing,
 } from './market'
 import { identityPreview, reviewIdentity, uploadIdentity, verificationQueue, viewIdentity } from './verification'
 
@@ -609,7 +610,11 @@ async function dashboard(actor: Actor) {
     alerts,
     unreadAlerts: alerts.filter(item => item.id > lastAlertId).length,
     help: helpRows,
-    ownListings,
+    ownListings: ownListings.map(item => ({
+      ...item,
+      hasBanner: !!item.bannerType,
+      bannerUrl: item.bannerType ? `/api/listings/${item.id}/banner?v=${encodeURIComponent(item.bannerUpdatedAt || item.createdAt)}` : null,
+    })),
     referrals,
     referralCount: invited.count,
     invitedUsers: invited.items,
@@ -987,9 +992,12 @@ async function storePromoSettings(actor: Actor, data: Record<string, unknown>) {
 
     if (mode === 'ad_promo' || mode === 'all') {
       const adPromoEnabled = data.adPromoEnabled === true
-      const adPromoPrice = integer(data.adPromoPrice ?? 10000, 100_000_000, adPromoEnabled ? 1000 : 0)
-      const adPromoDurationHours = integer(data.adPromoDurationHours ?? 24, 720, 1)
-      patch = { ...patch, adPromoEnabled, adPromoPrice, adPromoDurationHours }
+      const rawPrice = Number(data.adPromoPrice ?? 10000)
+      const rawDuration = Number(data.adPromoDurationHours ?? 24)
+      ensure(Number.isSafeInteger(rawPrice) && rawPrice >= 0 && rawPrice <= 100_000_000, 'Biaya promosi harus berupa angka bulat antara Rp0 hingga Rp100.000.000.')
+      if (adPromoEnabled) ensure(rawPrice >= 1000, 'Biaya promosi iklan minimal Rp1.000 saat fitur diaktifkan.')
+      ensure(Number.isSafeInteger(rawDuration) && rawDuration >= 1 && rawDuration <= 720, 'Durasi promosi harus antara 1 hingga 720 jam.')
+      patch = { ...patch, adPromoEnabled, adPromoPrice: rawPrice, adPromoDurationHours: rawDuration }
     }
 
     tx.set(firestore.collection('settings').doc('market'), { ...existing, ...patch, id: 1 })
@@ -1210,12 +1218,12 @@ export default async function handler(request: Request, context: Context) {
         return json({
           customDomain,
           firebase: {
-            apiKey: process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || '',
-            authDomain: customAuthDomain || process.env.FIREBASE_AUTH_DOMAIN || process.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-            projectId: process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '',
-            storageBucket: process.env.FIREBASE_STORAGE_BUCKET || process.env.VITE_FIREBASE_STORAGE_BUCKET || '',
-            messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-            appId: process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || '',
+            apiKey: process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || firebaseConfig.apiKey || '',
+            authDomain: customAuthDomain || process.env.FIREBASE_AUTH_DOMAIN || process.env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfig.authDomain || '',
+            projectId: process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId || '',
+            storageBucket: process.env.FIREBASE_STORAGE_BUCKET || process.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket || '',
+            messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId || '',
+            appId: process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || firebaseConfig.appId || '',
           },
           tiktokEnabled: !!(process.env.TIKTOK_CLIENT_KEY?.trim() && process.env.TIKTOK_CLIENT_SECRET?.trim()),
         })
@@ -1248,6 +1256,28 @@ export default async function handler(request: Request, context: Context) {
       return Response.json(payload, { status: 200, headers: { 'Cache-Control': 'public, max-age=300', 'X-Content-Type-Options': 'nosniff' } })
     }
     if (!param && route === 'catalog' && method === 'GET') return json(await catalog())
+    if (route === 'listings' && param && extension === 'banner' && method === 'GET') {
+      const listingId = id(param)
+      const snap = await firestore.collection('listings').doc(listingId).get()
+      const listing = snap.data() as Listing | undefined
+      ensure(listing?.bannerType, 'Banner layanan tidak ditemukan.', 404)
+      if (!listing.active) {
+        const auth = await identity(request, url)
+        ensure(auth && (auth.id === listing.sellerId || auth.admin), 'Banner layanan tidak ditemukan.', 404)
+      }
+      const file = bucket().file(`listing-banners/${listing.id}`)
+      const [exists] = await file.exists()
+      ensure(exists, 'File banner tidak ditemukan.', 404)
+      const stream = Readable.toWeb(file.createReadStream()) as ReadableStream
+      return new Response(stream, {
+        headers: {
+          'Content-Type': listing.bannerType,
+          'Cache-Control': listing.active ? 'public, max-age=300' : 'private, no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+        },
+      })
+    }
     if (route === 'referral' && param === 'lookup' && !extension && method === 'GET') {
       return json(await lookupReferralCode(url.searchParams.get('code')))
     }
@@ -1336,6 +1366,7 @@ export default async function handler(request: Request, context: Context) {
           activeOrders: sellerStats.activeOrders,
           maxActiveOrders: sellerStats.maxActiveOrders,
           slotFull: sellerStats.slotFull,
+          bannerUrl: l.bannerType ? `/api/listings/${l.id}/banner?v=${encodeURIComponent(l.bannerUpdatedAt || l.createdAt)}` : null,
           promoted,
           promotedUntil: promoted ? (l.promotedUntil || null) : null,
           _promotedAt: l.promotedAt || '',
@@ -1432,6 +1463,15 @@ export default async function handler(request: Request, context: Context) {
       expireDashboardCache()
       return json({ ok: true })
     }
+    if (route === 'listings' && param && extension === 'banner') {
+      ensure(Number(request.headers.get('content-length') || '0') < 3300000, 'Ukuran banner maksimal 3 MB.', 413)
+      const form = await request.formData()
+      const file = form.get('banner')
+      ensure(file instanceof File, 'Pilih gambar banner terlebih dahulu.')
+      await uploadListingBanner(actor, param, file)
+      expireDashboardCache(actor.id)
+      return json({ ok: true })
+    }
 
     const data = await fields(request)
     if (route === 'transactions' && !param) {
@@ -1445,7 +1485,7 @@ export default async function handler(request: Request, context: Context) {
     else if (route === 'profile' && !param) await profile(actor, data)
     else if (route === 'presence' && !param) await updatePresence(actor, data)
     else if (route === 'notifications' && param === 'read') { await markNotificationsRead(actor, data); expireDashboardCache(actor.id) }
-    else if (route === 'listings' && !param) { await saveListing(actor, data); expireDashboardCache(actor.id) }
+    else if (route === 'listings' && !param) { const saved = await saveListing(actor, data); expireDashboardCache(actor.id); return json({ ok: true, id: saved.id }) }
     else if (route === 'listings' && param && extension === 'toggle') { await toggleListingVisibility(actor, param, data.active === true); expireDashboardCache(actor.id) }
     else if (route === 'listings' && param && extension === 'promote') { await promoteListing(actor, param, data.key); adminExtrasCache = null; expireDashboardCache(actor.id) }
     else if (route === 'listings' && param && extension === 'delete') { await deleteListing(actor, param); expireDashboardCache(actor.id) }

@@ -2,6 +2,7 @@ import { createServer } from 'node:http'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import express from 'express'
+import firebaseConfig from './firebase-applet-config.json'
 import apiHandler from './netlify/server/index'
 import { configuration } from './netlify/server/market'
 
@@ -44,7 +45,7 @@ app.get('/.netlify/images', (req, res, next) => {
 })
 
 app.all('/__/auth/*splat', async (req, res) => {
-  const projectId = process.env.FIREBASE_PROJECT_ID?.trim()
+  const projectId = process.env.FIREBASE_PROJECT_ID?.trim() || firebaseConfig.projectId?.trim()
   if (!projectId) {
     res.status(404).end()
     return
