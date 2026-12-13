@@ -1,20 +1,39 @@
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
+import { and, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm'
 import { Readable } from 'node:stream'
 export interface Config { path: string }
 export interface Context { deploy?: { context?: string } }
-import firebaseConfig from '../../firebase-applet-config.json'
-import { adminAuth, bucket, firestore } from '../../db/index'
+import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' }
+import { adminAuth, bucket, firestore } from '../../db/index.js'
+import { db, isSqlConfigured } from '../../src/db/index.js'
+import {
+  accountSecurityPolicy as sqlAccountSecurityPolicy,
+  accounts as sqlAccounts,
+  activity as sqlActivity,
+  authAccounts,
+  authSessions,
+  authUsers,
+  authVerifications,
+  ledger as sqlLedger,
+  listings as sqlListings,
+  transactions as sqlTransactions,
+  testimonials as sqlTestimonials,
+  users as sqlLegacyUsers,
+} from '../../src/db/schema.js'
+import { findMarketplaceAccountByEmail } from '../../src/db/marketplace.js'
+import { getOrderActivitySql, getOrderDealsSql, getOrderMessagesSql, getOrderReviewSql, getSellerOrderReviewsSql } from '../../src/db/orders.js'
+import { auth as betterAuth } from '../../src/lib/auth.js'
 import {
   type Account, ACTIVE_ORDER_STATUSES, type Actor, MAX_BOOSTER_ACTIVE_ORDERS, type MarketSettings, Problem,
   accountBanks, announce, autoHideInactiveBoosterListings, canRefer, catalog, computeSellerOrderStats,
   configuration, createDeal, dealActions, dealExpiresAt, deleteListing, ensure, fresh, getDeal,
-  getSignupBonusState, id, integer, invalidateCatalogCache, invalidateConfigCache, invalidateOnboardCache,
+  getSignupBonusState, hasSignupBonusCapacity, id, integer, invalidateCatalogCache, invalidateConfigCache, invalidateOnboardCache, recordSignupBonus,
   isAccountInactiveTooLong, isAccountOnline, isFirestoreQuotaError, isFirestoreSetupError, isListingPromoted,
   isMissingIndexError, locked, normalizeBanks, onboard, payerFor, promoteListing, saveListing, sendMessage,
   settingsBanks, slugify, staff, sweepExpiredPending, text, toggleListingVisibility, uidPattern, updateDeal,
   uploadListingBanner, uploadProof, type Deal, type Listing,
-} from './market'
-import { identityPreview, reviewIdentity, uploadIdentity, verificationQueue, viewIdentity } from './verification'
+} from './market.js'
+import { identityPreview, reviewIdentity, uploadIdentity, verificationQueue, viewIdentity } from './verification.js'
 
 export const config: Config = { path: '/api/*' }
 const json = (value: unknown, status = 200, extraHeaders?: Record<string, string>) =>
@@ -30,30 +49,29 @@ function parseCookies(header: string | null) {
   return out
 }
 
-function extractToken(request: Request, url: URL) {
-  const auth = request.headers.get('authorization')
-  if (auth?.startsWith('Bearer ')) return auth.slice(7).trim()
-  const qp = url.searchParams.get('token')
-  if (qp) return qp.trim()
-  return parseCookies(request.headers.get('cookie')).jokihub_session || null
-}
+const configuredAdminEmail = () => (process.env.JOKIHUB_ADMIN_EMAIL || process.env.RANKFORGE_ADMIN_EMAIL)?.trim().toLowerCase() || ''
+const isConfiguredAdminEmail = (email: unknown): boolean =>
+  typeof email === 'string' && email.trim().toLowerCase() === configuredAdminEmail()
 
-async function identity(request: Request, url: URL) {
-  const token = extractToken(request, url)
-  if (!token) return null
-  const decoded = await adminAuth.verifyIdToken(token).catch(() => null)
-  if (!decoded || !uidPattern.test(decoded.uid)) return null
-  const provider = decoded.firebase?.sign_in_provider || 'password'
-  const isSocialCustom = provider === 'custom' || provider === 'google.com'
-  const email = typeof decoded.email === 'string' ? decoded.email.toLowerCase() : `${decoded.uid}@tiktok.jokihub.local`
-  if (!decoded.email_verified && !isSocialCustom) return null
-  const adminEmail = (process.env.JOKIHUB_ADMIN_EMAIL || process.env.RANKFORGE_ADMIN_EMAIL)?.trim().toLowerCase()
+async function identity(request: Request, _url: URL) {
+  const session = await betterAuth.api.getSession({ headers: request.headers }).catch(() => null)
+  const user = session?.user
+  if (!user?.emailVerified || !uidPattern.test(user.id)) return null
+
+  const email = user.email.trim().toLowerCase()
+  const account = isSqlConfigured()
+    ? await findMarketplaceAccountByEmail(email)
+    : await firestore.collection('accounts').where('email', '==', email).limit(2).get().then(matches => {
+        if (matches.size > 1) return null
+        return matches.docs[0]?.data() as Account | undefined
+      })
+  const adminEmail = configuredAdminEmail()
   return {
-    id: decoded.uid,
+    id: account?.id || user.id,
     email,
-    name: typeof decoded.name === 'string' ? decoded.name : undefined,
-    provider: provider === 'google.com' ? 'google' : provider === 'custom' ? 'tiktok' : 'email',
-    admin: decoded.admin === true || (!!adminEmail && email === adminEmail && decoded.email_verified === true),
+    name: account?.name || user.name || undefined,
+    provider: 'email',
+    admin: !!adminEmail && email === adminEmail,
   }
 }
 
@@ -64,6 +82,80 @@ async function fields(request: Request) {
   const data = JSON.parse(raw)
   ensure(data && typeof data === 'object' && !Array.isArray(data), 'Data tidak valid.')
   return data as Record<string, unknown>
+}
+
+async function handleTestimonials(request: Request, url: URL) {
+  ensure(isSqlConfigured(), 'Testimoni belum tersedia.', 503)
+
+  if (request.method === 'GET') {
+    const [rows, actor] = await Promise.all([
+      db.select({ id: sqlTestimonials.id, body: sqlTestimonials.body, createdAt: sqlTestimonials.createdAt, name: sqlAccounts.name })
+        .from(sqlTestimonials)
+        .innerJoin(sqlAccounts, eq(sqlAccounts.id, sqlTestimonials.accountId))
+        .where(eq(sqlAccounts.kyc, 'approved'))
+        .orderBy(desc(sqlTestimonials.createdAt))
+        .limit(9),
+      identity(request, url),
+    ])
+    const account = actor ? await findMarketplaceAccountByEmail(actor.email) : null
+    const [existing] = account?.kyc === 'approved'
+      ? await db.select({ id: sqlTestimonials.id }).from(sqlTestimonials).where(eq(sqlTestimonials.accountId, account.id)).limit(1)
+      : []
+
+    return json({
+      items: rows.map(row => ({ ...row, name: row.name || 'Pemain JokiHub' })),
+      canSubmit: account?.kyc === 'approved' && !existing,
+      hasSubmitted: !!existing,
+    })
+  }
+
+  ensure(request.method === 'POST', 'Metode tidak didukung.', 405)
+  const actor = await identity(request, url)
+  ensure(actor, 'Masuk dengan email terverifikasi untuk melanjutkan.', 401)
+  const account = await findMarketplaceAccountByEmail(actor.email)
+  ensure(account?.kyc === 'approved', 'Hanya akun dengan verifikasi identitas yang disetujui yang dapat membuat testimoni.', 403)
+
+  const data = await fields(request)
+  const body = typeof data.body === 'string' ? data.body.trim() : ''
+  ensure(body.length >= 20 && body.length <= 800, 'Testimoni harus berisi 20–800 karakter.', 400)
+  ensure(!/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(body), 'Testimoni berisi karakter yang tidak didukung.', 400)
+
+  const [created] = await db.insert(sqlTestimonials)
+    .values({ id: randomUUID(), accountId: account.id, body })
+    .onConflictDoNothing({ target: sqlTestimonials.accountId })
+    .returning({ id: sqlTestimonials.id, body: sqlTestimonials.body, createdAt: sqlTestimonials.createdAt })
+  ensure(created, 'Setiap akun terverifikasi hanya dapat mengirim satu testimoni.', 409)
+  return json({ ok: true }, 201)
+}
+
+async function boundedMultipart(request: Request, fileLimit = 3 * 1024 * 1024) {
+  const contentType = request.headers.get('content-type') || ''
+  ensure(contentType.startsWith('multipart/form-data;') && request.body, 'Format unggahan tidak valid.', 415)
+  const envelopeLimit = fileLimit + 65536
+  const contentLength = request.headers.get('content-length')
+  if (contentLength !== null) {
+    ensure(/^\d+$/.test(contentLength), 'Ukuran unggahan tidak valid.', 400)
+    ensure(Number(contentLength) <= envelopeLimit, 'Ukuran unggahan maksimal 3 MB.', 413)
+  }
+
+  let received = 0
+  const boundedBody = request.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      received += chunk.byteLength
+      ensure(received <= envelopeLimit, 'Ukuran unggahan maksimal 3 MB.', 413)
+      controller.enqueue(chunk)
+    },
+  }))
+
+  let form: FormData
+  try {
+    form = await new Response(boundedBody, { headers: { 'Content-Type': contentType } }).formData()
+  } catch (error) {
+    if (error instanceof Problem) throw error
+    throw new Problem('Format multipart tidak valid.', 400)
+  }
+  ensure(received <= envelopeLimit, 'Ukuran unggahan maksimal 3 MB.', 413)
+  return form
 }
 
 async function getActivityForActor(actor: Actor, afterId = 0) {
@@ -85,18 +177,26 @@ async function getActivityForActor(actor: Actor, afterId = 0) {
   const queries: FirebaseFirestore.Query[] = [firestore.collection('activity').where('accountId', '==', actor.id)]
   if (staff(actor)) queries.push(firestore.collection('activity').where('kind', '==', 'staff_queue'))
   if (actor.admin) queries.push(firestore.collection('activity').where('kind', '==', 'admin_queue'))
-  const batches = await Promise.all(queries.map(runActivityQuery))
+  const [batches, sqlRows] = await Promise.all([
+    Promise.all(queries.map(runActivityQuery)),
+    isSqlConfigured() ? getOrderActivitySql(actor, afterId) : Promise.resolve([]),
+  ])
   const map = new Map<number, ActivityRow>()
   for (const rows of batches) {
     for (const row of rows) map.set(row.id, row)
   }
+  for (const row of sqlRows) map.set(row.id, row as ActivityRow)
   return [...map.values()].sort((a, b) => b.id - a.id).slice(0, 60)
 }
 
 async function getDealsForActor(actor: Actor): Promise<Deal[]> {
   if (staff(actor)) {
-    const snap = await firestore.collection('transactions').orderBy('updatedAt', 'desc').limit(160).get()
-    return snap.docs.map(d => d.data() as Deal)
+    const [snap, sqlOrders] = await Promise.all([
+      firestore.collection('transactions').orderBy('updatedAt', 'desc').limit(160).get(),
+      isSqlConfigured() ? getOrderDealsSql(actor) : Promise.resolve([]),
+    ])
+    const legacyDeals = snap.docs.map(d => d.data() as Deal).filter(deal => deal.kind !== 'order')
+    return [...legacyDeals, ...sqlOrders].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 160)
   }
   const runDealQuery = async (field: 'requesterId' | 'partnerId') => {
     try {
@@ -111,9 +211,14 @@ async function getDealsForActor(actor: Actor): Promise<Deal[]> {
         .slice(0, 120)
     }
   }
-  const [reqDeals, partDeals] = await Promise.all([runDealQuery('requesterId'), runDealQuery('partnerId')])
+  const [reqDeals, partDeals, sqlOrders] = await Promise.all([
+    runDealQuery('requesterId'),
+    runDealQuery('partnerId'),
+    isSqlConfigured() ? getOrderDealsSql(actor) : Promise.resolve([]),
+  ])
   const map = new Map<string, Deal>()
-  for (const deal of [...reqDeals, ...partDeals]) map.set(deal.id, deal)
+  for (const deal of [...reqDeals, ...partDeals].filter(deal => deal.kind !== 'order')) map.set(deal.id, deal)
+  for (const deal of sqlOrders) map.set(deal.id, deal)
   return [...map.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 160)
 }
 
@@ -138,7 +243,7 @@ let adminExtrasCache: {
   data: {
     people: unknown[]
     financial: unknown[]
-    promoStats: { signupBonusCount: number; signupBonusTotal: number; adPromoCount: number; adPromoRevenue: number }
+    promoStats: { signupBonusCount: number; signupBonusTotal: number; boosterSignupBonusCount: number; boosterSignupBonusTotal: number; adPromoCount: number; adPromoRevenue: number }
   }
   expiresAt: number
 } | null = null
@@ -146,15 +251,30 @@ let adminExtrasCache: {
 async function getTopReferrers(): Promise<TopReferrerItem[]> {
   if (topReferrersCache && Date.now() < topReferrersCache.expiresAt) return topReferrersCache.data
   try {
-    const [accountsSnap, commissionSnap] = await Promise.all([
+    const [accountsSnap, commissionSnap, sqlAccountRows, sqlCommissionRows] = await Promise.all([
       firestore.collection('accounts').limit(300).get(),
       firestore.collection('ledger').where('event', '==', 'commission').limit(600).get(),
+      isSqlConfigured()
+        ? db.select({ id: sqlAccounts.id, name: sqlAccounts.name, role: sqlAccounts.role, suspended: sqlAccounts.suspended, kyc: sqlAccounts.kyc, referredBy: sqlAccounts.referredBy, createdAt: sqlAccounts.createdAt }).from(sqlAccounts).orderBy(desc(sqlAccounts.createdAt)).limit(300)
+        : Promise.resolve([]),
+      isSqlConfigured()
+        ? db.select({ accountId: sqlLedger.accountId, available: sqlLedger.available }).from(sqlLedger).where(eq(sqlLedger.event, 'commission')).orderBy(desc(sqlLedger.createdAt)).limit(600)
+        : Promise.resolve([]),
     ])
     const accountById = new Map<string, Account>()
     const invitedCounts = new Map<string, { total: number; verified: number }>()
     for (const doc of accountsSnap.docs) {
       const acc = doc.data() as Account
       accountById.set(acc.id, acc)
+    }
+    for (const row of sqlAccountRows) {
+      if (!accountById.has(row.id)) {
+        accountById.set(row.id, {
+          ...row,
+          email: '', slug: '', bio: '', kyc: row.kyc as Account['kyc'], referralCode: '',
+          bank: '', phone: '', whatsapp: '', telegram: '',
+        } as Account)
+      }
     }
     for (const acc of accountById.values()) {
       if (!acc.referredBy || acc.referredBy === acc.id) continue
@@ -166,6 +286,13 @@ async function getTopReferrers(): Promise<TopReferrerItem[]> {
     const commissionStats = new Map<string, { orders: number; total: number }>()
     for (const doc of commissionSnap.docs) {
       const row = doc.data() as { accountId?: string | null; available?: number }
+      if (!row.accountId) continue
+      const stat = commissionStats.get(row.accountId) || { orders: 0, total: 0 }
+      stat.orders += 1
+      stat.total += row.available || 0
+      commissionStats.set(row.accountId, stat)
+    }
+    for (const row of sqlCommissionRows) {
       if (!row.accountId) continue
       const stat = commissionStats.get(row.accountId) || { orders: 0, total: 0 }
       stat.orders += 1
@@ -223,7 +350,14 @@ async function lookupReferralCode(rawCode: string | null) {
   if (cached && Date.now() < cached.expiresAt) return cached.data
   try {
     const snap = await firestore.collection('accounts').where('referralCode', '==', code).limit(1).get()
-    const acc = snap.docs[0]?.data() as Account | undefined
+    let acc = snap.docs[0]?.data() as Account | undefined
+    if (!acc && isSqlConfigured()) {
+      const [sqlAccount] = await db.select({ id: sqlAccounts.id, name: sqlAccounts.name, role: sqlAccounts.role, suspended: sqlAccounts.suspended })
+        .from(sqlAccounts)
+        .where(eq(sqlAccounts.referralCode, code))
+        .limit(1)
+      if (sqlAccount) acc = { ...sqlAccount, email: '', slug: '', bio: '', kyc: 'unverified', referralCode: code } as Account
+    }
     const result = canRefer(acc)
       ? { valid: true, code, name: acc!.name }
       : { valid: false, code: '', name: '' }
@@ -326,15 +460,25 @@ async function dashboard(actor: Actor) {
   }
   const getCommissionSum = async () => {
     try {
-      const snap = await firestore.collection('ledger').where('accountId', '==', actor.id).where('event', '==', 'commission').get()
-      return snap.docs.reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
+      const [snap, sqlRows] = await Promise.all([
+        firestore.collection('ledger').where('accountId', '==', actor.id).where('event', '==', 'commission').get(),
+        isSqlConfigured()
+          ? db.select({ available: sqlLedger.available }).from(sqlLedger).where(and(eq(sqlLedger.accountId, actor.id), eq(sqlLedger.event, 'commission')))
+          : Promise.resolve([]),
+      ])
+      const firestoreTotal = snap.docs.reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
+      return firestoreTotal + sqlRows.reduce((sum, row) => sum + row.available, 0)
     } catch (error) {
       if (isFirestoreQuotaError(error)) return stale?.referrals ?? 0
       if (!isMissingIndexError(error)) throw error
       const snap = await firestore.collection('ledger').where('accountId', '==', actor.id).get()
-      return snap.docs
+      const firestoreTotal = snap.docs
         .filter(doc => doc.data().event === 'commission')
         .reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
+      if (!isSqlConfigured()) return firestoreTotal
+      const sqlRows = await db.select({ available: sqlLedger.available }).from(sqlLedger)
+        .where(and(eq(sqlLedger.accountId, actor.id), eq(sqlLedger.event, 'commission')))
+      return firestoreTotal + sqlRows.reduce((sum, row) => sum + row.available, 0)
     }
   }
   const getMerchants = async () => {
@@ -342,14 +486,14 @@ async function dashboard(actor: Actor) {
     let rows: Account[]
     try {
       try {
-        const snap = await firestore.collection('accounts').where('role', '==', 'merchant').where('advertised', '==', true).where('kyc', '==', 'approved').where('suspended', '==', false).limit(100).get()
+        const snap = await firestore.collection('accounts').where('role', '==', 'merchant').where('advertised', '==', true).where('kyc', '==', 'approved').limit(100).get()
         rows = snap.docs.map(d => d.data() as Account)
       } catch (error) {
         if (!isMissingIndexError(error)) throw error
         const snap = await firestore.collection('accounts').where('role', '==', 'merchant').get()
         rows = snap.docs
           .map(d => d.data() as Account)
-          .filter(m => m.advertised && m.kyc === 'approved' && !m.suspended)
+          .filter(m => m.advertised && m.kyc === 'approved')
           .slice(0, 100)
       }
       const staleMerchants: Account[] = []
@@ -380,21 +524,31 @@ async function dashboard(actor: Actor) {
   }
   const getInvitedUsers = async () => {
     try {
-      const snap = await firestore.collection('accounts').where('referredBy', '==', actor.id).get()
-      const rows = snap.docs
-        .map(d => d.data() as Account)
-        .filter(acc => acc.id !== actor.id)
-        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
-      return {
-        count: rows.length,
-        items: rows.slice(0, 100).map(u => ({
-          id: u.id,
-          name: u.name,
-          role: u.role,
-          kyc: u.kyc,
-          createdAt: u.createdAt,
-        })),
+      const [snap, sqlRows] = await Promise.all([
+        firestore.collection('accounts').where('referredBy', '==', actor.id).get(),
+        isSqlConfigured()
+          ? db.select({ id: sqlAccounts.id, name: sqlAccounts.name, role: sqlAccounts.role, kyc: sqlAccounts.kyc, createdAt: sqlAccounts.createdAt })
+            .from(sqlAccounts).where(eq(sqlAccounts.referredBy, actor.id)).orderBy(desc(sqlAccounts.createdAt)).limit(300)
+          : Promise.resolve([]),
+      ])
+      const rowsById = new Map<string, { id: string; name: string; role: string; kyc: string; createdAt: string }>()
+      for (const doc of snap.docs) {
+        const account = doc.data() as Account
+        if (account.id !== actor.id) rowsById.set(account.id, {
+          id: account.id, name: account.name, role: account.role, kyc: account.kyc, createdAt: account.createdAt,
+        })
       }
+      for (const account of sqlRows) {
+        if (!rowsById.has(account.id)) rowsById.set(account.id, {
+          id: account.id,
+          name: account.name,
+          role: account.role,
+          kyc: account.kyc,
+          createdAt: account.createdAt instanceof Date ? account.createdAt.toISOString() : String(account.createdAt || ''),
+        })
+      }
+      const rows = [...rowsById.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      return { count: rows.length, items: rows.slice(0, 100) }
     } catch (error) {
       if (isFirestoreQuotaError(error)) {
         return { count: stale?.referralCount ?? 0, items: stale?.invitedUsers || [] }
@@ -440,7 +594,7 @@ async function dashboard(actor: Actor) {
       getTopReferrers(),
     ])
   } catch (error) {
-    if (isFirestoreQuotaError(error) && cachedEntry?.data) {
+    if (isFirestoreQuotaError(error) && cachedEntry?.data && cachedEntry.expiresAt > Date.now()) {
       return cachedEntry.data
     }
     throw error
@@ -476,22 +630,23 @@ async function dashboard(actor: Actor) {
 
   let people: unknown[] = []
   let financial: unknown[] = []
-  let promoStats = { signupBonusCount: 0, signupBonusTotal: 0, adPromoCount: 0, adPromoRevenue: 0 }
+  let promoStats = { signupBonusCount: 0, signupBonusTotal: 0, boosterSignupBonusCount: 0, boosterSignupBonusTotal: 0, adPromoCount: 0, adPromoRevenue: 0 }
   if (actor.admin) {
     if (adminExtrasCache && Date.now() < adminExtrasCache.expiresAt) {
       ;({ people, financial, promoStats } = adminExtrasCache.data)
     } else {
       try {
-        const [peopleSnap, completedSnap, bonusLedgerSnap, promoLedgerSnap] = await Promise.all([
+        const [peopleSnap, completedSnap, bonusLedgerSnap, boosterBonusLedgerSnap, promoLedgerSnap] = await Promise.all([
           firestore.collection('accounts').orderBy('createdAt', 'desc').limit(150).get(),
           firestore.collection('transactions').where('status', '==', 'completed').get(),
           firestore.collection('ledger').where('event', '==', 'signup_bonus').get().catch(() => null),
+          firestore.collection('ledger').where('event', '==', 'booster_signup_bonus').get().catch(() => null),
           firestore.collection('ledger').where('event', '==', 'promotion_fee').get().catch(() => null),
         ])
         people = peopleSnap.docs.map(d => {
-          const p = d.data() as Account
-          return { id: p.id, name: p.name, email: p.email, role: p.role, suspended: p.suspended, kyc: p.kyc, hasDocument: !!p.kycDocument }
-        })
+          const p = d.data() as Account & { metadata?: Record<string, unknown> }
+          return { id: p.id, name: p.name, email: p.email, role: p.role, suspended: false, kyc: p.kyc, hasDocument: !!p.kycDocument, isAdmin: isConfiguredAdminEmail(p.email), isDeleted: !!p.metadata?.deletedAt }
+        }).filter(person => !person.isDeleted)
         const grouped = new Map<string, { kind: string; volume: number; fee: number; commission: number; total: number }>()
         for (const doc of completedSnap.docs) {
           const t = doc.data() as Deal
@@ -506,6 +661,10 @@ async function dashboard(actor: Actor) {
         if (bonusLedgerSnap) {
           promoStats.signupBonusCount = bonusLedgerSnap.docs.length
           promoStats.signupBonusTotal = bonusLedgerSnap.docs.reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
+        }
+        if (boosterBonusLedgerSnap) {
+          promoStats.boosterSignupBonusCount = boosterBonusLedgerSnap.docs.length
+          promoStats.boosterSignupBonusTotal = boosterBonusLedgerSnap.docs.reduce((sum, doc) => sum + ((doc.data().available as number) || 0), 0)
         }
         if (promoLedgerSnap) {
           promoStats.adPromoCount = promoLedgerSnap.docs.length
@@ -529,12 +688,23 @@ async function dashboard(actor: Actor) {
     ? await resolveAdminContact(info)
     : undefined
   const signupBonusState = getSignupBonusState(info, nowMs)
+  const boosterSignupBonusState = getSignupBonusState({
+    signupBonusEnabled: info.boosterSignupBonusEnabled,
+    signupBonusAmount: info.boosterSignupBonusAmount,
+    signupBonusStartDate: info.boosterSignupBonusStartDate,
+    signupBonusEndDate: info.boosterSignupBonusEndDate,
+  }, nowMs)
   const createdMs = currentAccount.createdAt ? new Date(currentAccount.createdAt).getTime() : 0
   const newMemberEligible = signupBonusState.active
     && !currentAccount.signupBonusPaid
     && Number.isFinite(createdMs)
     && createdMs >= signupBonusState.startMs
     && createdMs <= signupBonusState.endMs
+  const newBoosterEligible = boosterSignupBonusState.active
+    && !currentAccount.boosterSignupBonusPaid
+    && Number.isFinite(createdMs)
+    && createdMs >= boosterSignupBonusState.startMs
+    && createdMs <= boosterSignupBonusState.endMs
   const currentBanks = accountBanks(currentAccount)
   const platformBanks = settingsBanks(info)
   const result = {
@@ -559,8 +729,22 @@ async function dashboard(actor: Actor) {
       signupBonusPaid: !!currentAccount.signupBonusPaid,
       signupBonusAmount: currentAccount.signupBonusAmount || 0,
       signupBonusEligible: newMemberEligible,
+      boosterSignupBonusPaid: !!currentAccount.boosterSignupBonusPaid,
+      boosterSignupBonusAmount: currentAccount.boosterSignupBonusAmount || 0,
+      boosterSignupBonusEligible: newBoosterEligible,
     },
-    verification: { hasDocument: !!currentAccount.kycDocument, reason: currentAccount.kycRejection || null, requests: verificationRequests },
+    verification: {
+      identity: actor.admin ? null : {
+        fullName: currentAccount.kycFullName || '',
+        allowNameChange: currentAccount.kyc === 'unverified' && !!currentAccount.kycDocument && !!currentAccount.kycReviewerId,
+        address: currentAccount.kycAddress || '',
+        postalCode: currentAccount.kycPostalCode || '',
+        nik: currentAccount.kycNik || '',
+      },
+      hasDocument: !!currentAccount.kycDocument,
+      reason: currentAccount.kycRejection || null,
+      requests: verificationRequests,
+    },
     info: {
       feeBps: info.feeBps, referralBps: info.referralBps, cashEnabled: info.cashEnabled,
       merchantMinDeposit: info.merchantMinDeposit || 10000, roleSwitchDays: info.roleSwitchDays ?? 1,
@@ -570,6 +754,11 @@ async function dashboard(actor: Actor) {
       adminWhatsapp: actor.admin ? (info.adminWhatsapp || '') : undefined,
       adminTelegram: actor.admin ? (info.adminTelegram || '') : undefined,
       adminEmail: actor.admin ? (info.adminEmail || '') : undefined,
+      socialFacebook: actor.admin ? (info.socialFacebook || '') : undefined,
+      socialYoutube: actor.admin ? (info.socialYoutube || '') : undefined,
+      socialX: actor.admin ? (info.socialX || '') : undefined,
+      socialTiktok: actor.admin ? (info.socialTiktok || '') : undefined,
+      socialTelegram: actor.admin ? (info.socialTelegram || '') : undefined,
       adminContact,
       signupBonus: actor.admin
         ? {
@@ -579,13 +768,32 @@ async function dashboard(actor: Actor) {
             amount: signupBonusState.amount,
             startDate: signupBonusState.startDate,
             endDate: signupBonusState.endDate,
-            ...promoStats,
+            signupBonusCount: promoStats.signupBonusCount,
+            signupBonusTotal: promoStats.signupBonusTotal,
           }
         : {
             active: signupBonusState.active,
             amount: signupBonusState.active ? signupBonusState.amount : 0,
             startDate: signupBonusState.active ? signupBonusState.startDate : '',
             endDate: signupBonusState.active ? signupBonusState.endDate : '',
+          },
+      boosterSignupBonus: actor.admin
+        ? {
+            enabled: boosterSignupBonusState.enabled,
+            active: boosterSignupBonusState.active,
+            status: boosterSignupBonusState.status,
+            amount: boosterSignupBonusState.amount,
+            recipientLimit: info.boosterSignupBonusRecipientLimit ?? 0,
+            startDate: boosterSignupBonusState.startDate,
+            endDate: boosterSignupBonusState.endDate,
+            boosterSignupBonusCount: promoStats.boosterSignupBonusCount,
+            boosterSignupBonusTotal: promoStats.boosterSignupBonusTotal,
+          }
+        : {
+            active: boosterSignupBonusState.active,
+            amount: boosterSignupBonusState.active ? boosterSignupBonusState.amount : 0,
+            startDate: boosterSignupBonusState.active ? boosterSignupBonusState.startDate : '',
+            endDate: boosterSignupBonusState.active ? boosterSignupBonusState.endDate : '',
           },
       adPromo: {
         enabled: !!info.adPromoEnabled,
@@ -629,7 +837,9 @@ async function dealDetails(actor: Actor, dealId: string, page: string | null) {
   await sweepExpiredPending()
   const deal = await getDeal(dealId, actor)
   const beforeIso = page && Number.isFinite(new Date(page).getTime()) ? new Date(page).toISOString() : null
+  const sqlOrder = isSqlConfigured() && deal.kind === 'order'
   const getMessages = async () => {
+    if (sqlOrder) return getOrderMessagesSql(deal.id, beforeIso ? new Date(beforeIso) : null)
     try {
       let msgQuery = firestore.collection('messages').where('transactionId', '==', deal.id)
       if (beforeIso) msgQuery = msgQuery.where('createdAt', '<', beforeIso)
@@ -647,19 +857,31 @@ async function dealDetails(actor: Actor, dealId: string, page: string | null) {
   }
   const isMerchantPlatformDeal = deal.kind === 'merchant_deposit' || deal.kind === 'merchant_withdrawal'
   const isCustomerDeposit = deal.kind === 'deposit' && !!deal.partnerId
-  const [msgDocs, reviewSnap, adminContact, merchantPartnerSnap] = await Promise.all([
+  const isCashDeal = ['deposit', 'withdrawal', 'merchant_deposit', 'merchant_withdrawal'].includes(deal.kind)
+  const canSeeVerifiedName = actor.admin || actor.id === deal.requesterId || actor.id === deal.partnerId
+  const accountHolderId = deal.kind === 'deposit' ? deal.partnerId : deal.requesterId
+  const [msgDocs, reviewData, adminContact, merchantPartnerSnap, accountHolderSnap] = await Promise.all([
     getMessages(),
-    firestore.collection('reviews').doc(deal.id).get(),
+    sqlOrder
+      ? getOrderReviewSql(deal.id)
+      : firestore.collection('reviews').doc(deal.id).get().then(snap => snap.exists ? snap.data() : null),
     isMerchantPlatformDeal ? configuration().then(resolveAdminContact) : Promise.resolve(undefined),
     isCustomerDeposit ? firestore.collection('accounts').doc(deal.partnerId!).get().catch(() => null) : Promise.resolve(null),
+    isCashDeal && canSeeVerifiedName && !isCustomerDeposit && accountHolderId
+      ? firestore.collection('accounts').doc(accountHolderId).get().catch(() => null)
+      : Promise.resolve(null),
   ])
   const thread = msgDocs.map(m => ({ id: m.id, authorId: m.authorId, author: m.authorName || 'Pengguna', body: m.body, created: m.createdAt })).reverse()
-  const review = reviewSnap.exists ? { rating: reviewSnap.data()!.rating, body: reviewSnap.data()!.body } : null
+  const review = reviewData ? { rating: reviewData.rating, body: reviewData.body } : null
   const { bank, banks, phone, proofDigest, bankReference, key, proofType, ...safe } = deal
   const canSeePayment = actor.admin || !staff(actor)
   const actions = dealActions(deal, actor).filter(action => action !== 'review' || !review)
   const canSend = !['completed', 'cancelled'].includes(deal.status) && (!staff(actor) || deal.status === 'disputed' || deal.operatorId === actor.id)
   const merchantPartner = merchantPartnerSnap?.data() as Account | undefined
+  const accountHolder = (isCustomerDeposit ? merchantPartnerSnap?.data() : accountHolderSnap?.data()) as Account | undefined
+  const accountHolderName = isCashDeal && canSeeVerifiedName && accountHolder?.kyc === 'approved'
+    ? accountHolder.kycFullName?.trim() || ''
+    : ''
   const merchantContact = merchantPartner && canSeePayment ? {
     name: merchantPartner.name,
     phone: merchantPartner.phone || '',
@@ -679,6 +901,7 @@ async function dealDetails(actor: Actor, dealId: string, page: string | null) {
     phone: canSeePayment ? phone : '', bankReference: canSeePayment ? bankReference : null,
     proof: canSeePayment && !!proofType, actions, thread, review, canSend,
     canPay: actor.id === payerFor(deal) && deal.status === 'active',
+    accountHolderName,
     adminContact,
     merchantContact,
   }
@@ -691,6 +914,16 @@ function normalizeTelegram(raw: unknown) {
   return cleaned
 }
 
+function normalizeSocialUrl(raw: unknown, label: string, domains: string[]) {
+  const value = text(raw ?? '', 255).trim()
+  if (!value) return ''
+  let url: URL
+  try { url = new URL(value) } catch { throw new Problem(`URL ${label} tidak valid.`) }
+  ensure(url.protocol === 'https:' && !url.username && !url.password, `URL ${label} harus menggunakan HTTPS.`)
+  ensure(domains.some(domain => url.hostname === domain || url.hostname.endsWith(`.${domain}`)), `URL ${label} harus berasal dari platform yang sesuai.`)
+  return url.href
+}
+
 function formatRoleCooldown(ms: number) {
   const mins = Math.max(1, Math.ceil(ms / 60_000))
   const days = Math.floor(mins / 1440)
@@ -701,8 +934,13 @@ function formatRoleCooldown(ms: number) {
   return `${mins} menit`
 }
 
-async function profile(actor: Actor, data: Record<string, unknown>) {
-  return locked(async tx => {
+async function profile(actor: Actor, data: Record<string, unknown>, authUserId?: string) {
+  let displayNameChanged = false
+  let displayNameChangedAt: Date | string | null = null
+  let sqlProfilePatch: Partial<typeof sqlAccounts.$inferInsert> = {}
+  let boosterBonusAmountForSql = 0
+  let memberBonusAmountForSql = 0
+  const saveProfile = () => locked(async tx => {
     const [current, settings] = await Promise.all([fresh(tx, actor), configuration(tx)])
     const allowedRoles = ['user', 'booster', 'merchant'] as const
     const requestedRole = typeof data.role === 'string' && allowedRoles.includes(data.role as typeof allowedRoles[number])
@@ -710,6 +948,39 @@ async function profile(actor: Actor, data: Record<string, unknown>) {
       : current.role
     const roleChanged = !staff(current) && requestedRole !== current.role
     const role = roleChanged ? requestedRole : current.role
+    const nowIso = new Date().toISOString()
+    let boosterBonusPatch: Record<string, unknown> = {}
+    let memberBonusPatch: Record<string, unknown> = {}
+    let boosterBonusAmount = 0
+    let memberBonusAmount = 0
+    let boosterBonusMessage = ''
+    const memberBonusState = getSignupBonusState(settings)
+    const createdMs = current.createdAt ? new Date(current.createdAt).getTime() : 0
+    const createdDuringMemberPromo = Number.isFinite(createdMs) && createdMs >= memberBonusState.startMs && createdMs <= memberBonusState.endMs
+    if (!staff(current) && memberBonusState.active && memberBonusState.amount > 0 && createdDuringMemberPromo && !current.signupBonusPaid) {
+      memberBonusAmount = memberBonusState.amount
+      memberBonusPatch = recordSignupBonus(tx, current, memberBonusAmount, nowIso, 'member')
+    }
+    if (roleChanged && role === 'booster' && !current.boosterSignupBonusPaid) {
+      const boosterBonusState = getSignupBonusState({
+        signupBonusEnabled: settings.boosterSignupBonusEnabled,
+        signupBonusAmount: settings.boosterSignupBonusAmount,
+        signupBonusStartDate: settings.boosterSignupBonusStartDate,
+        signupBonusEndDate: settings.boosterSignupBonusEndDate,
+      })
+      const createdMs = current.createdAt ? new Date(current.createdAt).getTime() : 0
+      const createdDuringPromo = Number.isFinite(createdMs) && createdMs >= boosterBonusState.startMs && createdMs <= boosterBonusState.endMs
+      if (boosterBonusState.active && boosterBonusState.amount > 0 && createdDuringPromo) {
+        const hasCapacity = await hasSignupBonusCapacity(tx, 'booster', settings.boosterSignupBonusRecipientLimit ?? 0)
+        const nikId = current.kycNik ? createHash('sha256').update(current.kycNik).digest('hex') : ''
+        const nikRef = current.kycNik ? firestore.collection('boosterSignupBonusNiks').doc(nikId) : null
+        const nikSnap = nikRef && hasCapacity ? await tx.get(nikRef) : null
+        if (hasCapacity && !nikSnap?.exists) {
+          boosterBonusAmount = boosterBonusState.amount
+          boosterBonusMessage = ` Bonus pendaftaran penjoki sebesar Rp${new Intl.NumberFormat('id-ID').format(boosterBonusState.amount)} juga masuk ke saldo Anda.`
+        }
+      }
+    }
 
     if (roleChanged) {
       const cooldownDays = settings.roleSwitchDays ?? 1
@@ -752,12 +1023,27 @@ async function profile(actor: Actor, data: Record<string, unknown>) {
     }
 
     const name = text(data.name, 65, 2)
+    if (name !== current.name && !actor.admin) {
+      const changedAt = displayNameChangedAt ? new Date(displayNameChangedAt).getTime() : 0
+      ensure(
+        !displayNameChangedAt || (Number.isFinite(changedAt) && Date.now() - changedAt >= 30 * 86_400_000),
+        'Nama panggilan hanya dapat diubah satu kali setiap 30 hari.',
+        409,
+      )
+      displayNameChanged = true
+    }
     const slug = slugify(text(data.slug, 80, 3))
     ensure(slug.length >= 3, 'URL profil minimal 3 karakter.')
 
     const slugRef = firestore.collection('slugs').doc(slug)
     const slugSnap = await tx.get(slugRef)
     ensure(!slugSnap.exists || slugSnap.data()?.accountId === current.id, 'URL profil sudah digunakan pengguna lain.', 409)
+    if (boosterBonusAmount > 0) {
+      const balanceAfterMemberBonus = memberBonusAmount > 0
+        ? { ...current, available: current.available + memberBonusAmount }
+        : current
+      boosterBonusPatch = recordSignupBonus(tx, balanceAfterMemberBonus, boosterBonusAmount, nowIso, 'booster')
+    }
 
     const { bank, banks } = normalizeBanks(data.banks, data.bank)
     const phone = text(data.phone, 24)
@@ -779,22 +1065,109 @@ async function profile(actor: Actor, data: Record<string, unknown>) {
     for (const listingRef of listingsToDeactivate) {
       tx.update(listingRef, { active: false })
     }
-    const roleUpdatedAt = roleChanged ? new Date().toISOString() : (current.roleUpdatedAt || null)
-    const nowIso = new Date().toISOString()
+    const roleUpdatedAt = roleChanged ? nowIso : (current.roleUpdatedAt || null)
     const bio = text(data.bio, 1100)
     const merchantAdCreated = role === 'merchant' ? (advertised || !!current.merchantAdCreated || !!bio.trim()) : false
-    tx.update(firestore.collection('accounts').doc(actor.id), {
+    tx.set(firestore.collection('accounts').doc(actor.id), {
       name, slug, role, roleUpdatedAt, bio,
       bank, banks, phone, whatsapp, telegram,
       depositFeeBps, withdrawalFeeBps, merchantMinDeposit, merchantMinWithdrawal, advertised,
       merchantAdCreated,
       lastActiveAt: nowIso,
-    })
+      ...memberBonusPatch,
+      ...boosterBonusPatch,
+    }, { merge: true })
+    memberBonusAmountForSql = memberBonusAmount
+    boosterBonusAmountForSql = boosterBonusAmount
+    sqlProfilePatch = {
+      name, slug, role, roleUpdatedAt: roleUpdatedAt ? new Date(roleUpdatedAt) : null, bio,
+      bank, banks, phone, whatsapp, telegram,
+      depositFeeBps, withdrawalFeeBps, merchantMinDeposit, merchantMinWithdrawal,
+      advertised, merchantAdCreated, lastActiveAt: new Date(nowIso),
+      ...(memberBonusAmount > 0 ? {
+        available: current.available + memberBonusAmount + boosterBonusAmount,
+        signupBonusPaid: true,
+        signupBonusAmount: memberBonusAmount,
+        signupBonusPaidAt: new Date(nowIso),
+      } : {}),
+      ...(boosterBonusAmount > 0 ? {
+        available: current.available + memberBonusAmount + boosterBonusAmount,
+        boosterSignupBonusPaid: true,
+        boosterSignupBonusAmount: boosterBonusAmount,
+        boosterSignupBonusPaidAt: new Date(nowIso),
+      } : {}),
+    }
+    if (actor.admin) {
+      const socialFacebook = normalizeSocialUrl(data.socialFacebook, 'Facebook', ['facebook.com'])
+      const socialYoutube = normalizeSocialUrl(data.socialYoutube, 'YouTube', ['youtube.com', 'youtu.be'])
+      const socialX = normalizeSocialUrl(data.socialX, 'X', ['x.com', 'twitter.com'])
+      const socialTiktok = normalizeSocialUrl(data.socialTiktok, 'TikTok', ['tiktok.com'])
+      const socialTelegram = normalizeSocialUrl(data.socialTelegram, 'Telegram', ['t.me', 'telegram.me'])
+      tx.set(firestore.collection('settings').doc('market'), {
+        ...settings, socialFacebook, socialYoutube, socialX, socialTiktok, socialTelegram,
+      })
+    }
     const roleLabels: Record<string, string> = { user: 'Pemain', booster: 'Penjoki', merchant: 'Merchant' }
-    announce(tx, [actor.id], 'account', roleChanged ? `Peran akun diubah menjadi ${roleLabels[role] || role}.` : 'Profil akun diperbarui.')
+    const memberBonusMessage = memberBonusAmount > 0
+      ? ` Bonus pendaftaran member sebesar Rp${new Intl.NumberFormat('id-ID').format(memberBonusAmount)} juga masuk ke saldo Anda.`
+      : ''
+    announce(tx, [actor.id], 'account', roleChanged
+      ? `Peran akun diubah menjadi ${roleLabels[role] || role}.${memberBonusMessage}${boosterBonusMessage}`
+      : memberBonusAmount > 0 ? memberBonusMessage.trim() : 'Profil akun diperbarui.')
   })
+  if (actor.admin) {
+    await saveProfile()
+    if (isSqlConfigured()) {
+      await db.update(sqlAccounts).set(sqlProfilePatch).where(eq(sqlAccounts.id, actor.id))
+    }
+  } else {
+    ensure(isSqlConfigured(), 'Layanan keamanan akun sedang tidak tersedia.', 503)
+    const policyUserId = authUserId || actor.id
+    await db.transaction(async policyTx => {
+      await policyTx.execute(sql`
+        INSERT INTO public.account_security_policy (user_id, updated_at)
+        VALUES (${policyUserId}, now())
+        ON CONFLICT (user_id) DO NOTHING
+      `)
+      const policyResult = await policyTx.execute(sql`
+        SELECT display_name_changed_at
+        FROM public.account_security_policy
+        WHERE user_id = ${policyUserId}
+        FOR UPDATE
+      `)
+      displayNameChangedAt = (policyResult.rows[0] as { display_name_changed_at?: Date | string | null } | undefined)?.display_name_changed_at ?? null
+      await saveProfile()
+      await policyTx.update(sqlAccounts).set(sqlProfilePatch).where(eq(sqlAccounts.id, actor.id))
+      if (memberBonusAmountForSql > 0 || boosterBonusAmountForSql > 0) {
+        const createdAt = new Date()
+        const entries = []
+        if (memberBonusAmountForSql > 0) {
+          entries.push(
+            { id: randomUUID(), transactionId: null, accountId: actor.id, event: 'signup_bonus', available: memberBonusAmountForSql, held: 0, createdAt },
+            { id: randomUUID(), transactionId: null, accountId: null, event: 'signup_bonus_promo', available: -memberBonusAmountForSql, held: 0, createdAt },
+          )
+        }
+        if (boosterBonusAmountForSql > 0) {
+          entries.push(
+            { id: randomUUID(), transactionId: null, accountId: actor.id, event: 'booster_signup_bonus', available: boosterBonusAmountForSql, held: 0, createdAt },
+            { id: randomUUID(), transactionId: null, accountId: null, event: 'booster_signup_bonus_promo', available: -boosterBonusAmountForSql, held: 0, createdAt },
+          )
+        }
+        await policyTx.insert(sqlLedger).values(entries)
+      }
+      if (displayNameChanged) {
+        await policyTx.execute(sql`
+          UPDATE public.account_security_policy
+          SET display_name_changed_at = now(), updated_at = now()
+          WHERE user_id = ${policyUserId}
+        `)
+      }
+    })
+  }
   invalidateOnboardCache(actor.id)
+  actorCache.delete(actor.id)
   invalidateCatalogCache()
+  if (actor.admin) invalidateConfigCache()
   merchantsCache = null
   expireDashboardCache(actor.admin ? undefined : actor.id)
   topReferrersCache = null
@@ -853,6 +1226,24 @@ async function merchantAdAction(actor: Actor, data: Record<string, unknown>) {
     })
     announce(tx, [actor.id], 'account', advertised ? 'Iklan merchant disimpan dan ditampilkan.' : 'Iklan merchant disimpan.')
   })
+  if (isSqlConfigured()) {
+    const snapshot = await firestore.collection('accounts').doc(actor.id).get()
+    const updatedAccount = snapshot.data() as Account | undefined
+    if (updatedAccount) {
+      await db.update(sqlAccounts).set({
+        bio: updatedAccount.bio,
+        bank: updatedAccount.bank,
+        banks: updatedAccount.banks || [],
+        depositFeeBps: updatedAccount.depositFeeBps || 0,
+        withdrawalFeeBps: updatedAccount.withdrawalFeeBps || 0,
+        merchantMinDeposit: updatedAccount.merchantMinDeposit || 10000,
+        merchantMinWithdrawal: updatedAccount.merchantMinWithdrawal || 10000,
+        advertised: updatedAccount.advertised,
+        merchantAdCreated: updatedAccount.merchantAdCreated || false,
+        lastActiveAt: updatedAccount.lastActiveAt ? new Date(updatedAccount.lastActiveAt) : new Date(),
+      }).where(eq(sqlAccounts.id, actor.id))
+    }
+  }
   invalidateOnboardCache(actor.id)
   merchantsCache = null
   expireDashboardCache(actor.id)
@@ -880,17 +1271,193 @@ async function updatePresence(actor: Actor, data: Record<string, unknown>) {
   }
 }
 
-async function markNotificationsRead(actor: Actor, data: Record<string, unknown>) {
+async function markNotificationsRead(actor: Actor) {
   const alerts = await getActivityForActor(actor)
-  const latestId = alerts[0]?.id || 0
-  const requested = typeof data.lastAlertId === 'number' ? integer(data.lastAlertId, Number.MAX_SAFE_INTEGER, 0) : 0
-  const targetId = Math.max(latestId, requested, actor.lastAlertId || 0)
-  await firestore.collection('accounts').doc(actor.id).update({ lastAlertId: targetId })
+  const latestId = alerts.reduce((latest, item) => Math.max(latest, item.id), 0)
+  const targetId = Math.max(latestId, actor.lastAlertId || 0)
+  if (isSqlConfigured()) {
+    await db.update(sqlAccounts)
+      .set({ lastAlertId: sql`GREATEST(${sqlAccounts.lastAlertId}, ${targetId})` })
+      .where(eq(sqlAccounts.id, actor.id))
+      .returning({ id: sqlAccounts.id })
+  }
+
+  await firestore.collection('accounts').doc(actor.id).set({ lastAlertId: targetId }, { merge: true })
   invalidateOnboardCache(actor.id)
+  actorCache.delete(actor.id)
+}
+
+async function requestIdentityUpdateRelational(actor: Actor, accountId: string) {
+  const message = 'Admin meminta Anda memperbarui data dan mengirim ulang dokumen identitas. Buka menu Verifikasi Identitas untuk melanjutkan.'
+  await db.transaction(async tx => {
+    const [admin] = await tx.select().from(sqlAccounts).where(eq(sqlAccounts.id, actor.id)).for('update').limit(1)
+    ensure(admin && actor.admin, 'Akses khusus admin.', 403)
+    const [target] = await tx.select().from(sqlAccounts).where(eq(sqlAccounts.id, accountId)).for('update').limit(1)
+    ensure(target && target.id !== admin.id, 'Akun tujuan tidak ditemukan atau merupakan akun Anda.', 404)
+    ensure(['user', 'booster', 'merchant'].includes(target.role) && target.kyc === 'approved' && !!target.kycDocument, 'Hanya akun yang sudah terverifikasi yang dapat diminta memperbarui identitas.', 409)
+    const now = new Date()
+    await tx.update(sqlAccounts).set({ kyc: 'unverified', kycUpdated: now, kycReviewerId: admin.id, kycRejection: null }).where(eq(sqlAccounts.id, target.id))
+    for (const recipientId of [target.id, admin.id]) {
+      await tx.insert(sqlActivity).values({
+        id: String(Date.now() * 1000 + randomInt(0, 1000)),
+        accountId: recipientId,
+        transactionId: null,
+        kind: 'moderation',
+        label: message,
+        createdAt: now,
+      })
+    }
+  })
+  invalidateOnboardCache(accountId)
+  merchantsCache = null
+  adminExtrasCache = null
+  expireDashboardCache()
+}
+
+function deletedAccountPatch(account: Account, deletedAt: string) {
+  const suffix = createHash('sha256').update(account.id).digest('hex').slice(0, 24)
+  return {
+    email: `deleted+${suffix}@deleted.jokihub.invalid`,
+    name: 'Akun dihapus',
+    slug: `akun-dihapus-${suffix}`,
+    bio: '',
+    suspended: true,
+    kyc: 'unverified',
+    kycUpdated: null,
+    kycFullName: null,
+    kycAddress: null,
+    kycPostalCode: null,
+    kycNik: null,
+    kycDocument: null,
+    kycDocumentType: null,
+    kycRejection: null,
+    kycReviewerId: null,
+    referralCode: `deleted-${suffix}`,
+    referredBy: null,
+    bank: '',
+    banks: [],
+    phone: '',
+    whatsapp: '',
+    telegram: '',
+    advertised: false,
+    merchantAdCreated: false,
+    metadata: { deletedAt },
+  }
+}
+
+async function purgeIdentityArtifacts(account: Account) {
+  try {
+    const tasks: Promise<unknown>[] = []
+    if (account.kycDocument) {
+      tasks.push(bucket().file(`identity-documents/${account.kycDocument}`).delete({ ignoreNotFound: true }))
+      tasks.push(bucket().file(`identity-documents-preview/${account.kycDocument}`).delete({ ignoreNotFound: true }))
+    }
+    if (account.kycNik) {
+      tasks.push(firestore.collection('kycNiks').doc(account.kycNik).delete())
+      tasks.push(firestore.collection('signupBonusNiks').doc(account.kycNik).delete())
+      tasks.push(firestore.collection('boosterSignupBonusNiks').doc(createHash('sha256').update(account.kycNik).digest('hex')).delete())
+    }
+    await Promise.all(tasks)
+  } catch {
+    throw new Problem('Data identitas akun belum dapat dibersihkan. Akun belum dihapus; silakan coba lagi.', 503)
+  }
+}
+
+async function deleteAdminAccount(actor: Actor, targetId: string, confirmationEmail: string) {
+  const target = await locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(current.admin, 'Akses khusus admin.', 403)
+    const snapshot = await tx.get(firestore.collection('accounts').doc(targetId))
+    const account = snapshot.data() as (Account & { metadata?: Record<string, unknown> }) | undefined
+    ensure(account && account.id !== current.id, 'Akun tujuan tidak ditemukan atau merupakan akun Anda.', 404)
+    ensure(!account.metadata?.deletedAt, 'Akun ini sudah dihapus.', 409)
+    ensure(!isConfiguredAdminEmail(account.email) && String(account.role) !== 'admin', 'Akun admin utama tidak dapat dihapus.', 403)
+    ensure(confirmationEmail === account.email.trim().toLowerCase(), 'Email konfirmasi tidak cocok dengan akun.', 400)
+    ensure(Number(account.available || 0) === 0 && Number(account.held || 0) === 0, 'Akun hanya dapat dihapus setelah seluruh saldo tersedia dan tertahan menjadi nol.', 409)
+    const [requested, partnered] = await Promise.all([
+      tx.get(firestore.collection('transactions').where('requesterId', '==', account.id).where('status', 'in', ACTIVE_ORDER_STATUSES).limit(1)),
+      tx.get(firestore.collection('transactions').where('partnerId', '==', account.id).where('status', 'in', ACTIVE_ORDER_STATUSES).limit(1)),
+    ])
+    ensure(requested.empty && partnered.empty, 'Selesaikan atau batalkan transaksi aktif sebelum menghapus akun.', 409)
+    return account
+  })
+
+  await purgeIdentityArtifacts(target)
+  const deletedAt = new Date().toISOString()
+  const patch = deletedAccountPatch(target, deletedAt)
+
+  await db.transaction(async tx => {
+    if (isSqlConfigured()) {
+      const [stored] = await tx.select().from(sqlAccounts).where(eq(sqlAccounts.id, target.id)).for('update').limit(1)
+      ensure(stored && Number(stored.available || 0) === 0 && Number(stored.held || 0) === 0, 'Saldo akun berubah. Muat ulang sebelum menghapus.', 409)
+      const [activeTransaction] = await tx.select({ id: sqlTransactions.id }).from(sqlTransactions)
+        .where(and(
+          or(eq(sqlTransactions.requesterId, target.id), eq(sqlTransactions.partnerId, target.id)),
+          inArray(sqlTransactions.status, [...ACTIVE_ORDER_STATUSES]),
+        )).limit(1)
+      ensure(!activeTransaction, 'Selesaikan atau batalkan transaksi aktif sebelum menghapus akun.', 409)
+    }
+
+    const authUsersByEmail = await tx.select({ id: authUsers.id }).from(authUsers)
+      .where(eq(authUsers.email, target.email.trim().toLowerCase())).limit(2)
+    ensure(authUsersByEmail.length === 1, 'Identitas login akun tidak dapat dipastikan; akun tidak dihapus.', 409)
+    const authUser = authUsersByEmail[0]
+    ensure(authUser, 'Identitas login akun tidak dapat dipastikan; akun tidak dihapus.', 409)
+    const authUserId = authUser.id
+
+    await tx.delete(authSessions).where(eq(authSessions.userId, authUserId))
+    await tx.delete(authAccounts).where(eq(authAccounts.userId, authUserId))
+    await tx.delete(sqlAccountSecurityPolicy).where(eq(sqlAccountSecurityPolicy.userId, authUserId))
+    await tx.delete(authVerifications).where(or(
+      eq(authVerifications.identifier, target.email.trim().toLowerCase()),
+      eq(authVerifications.identifier, authUserId),
+    ))
+    await tx.delete(authUsers).where(eq(authUsers.id, authUserId))
+
+    if (isSqlConfigured()) {
+      await tx.update(sqlAccounts).set(patch).where(eq(sqlAccounts.id, target.id))
+      await tx.update(sqlListings).set({ active: false }).where(eq(sqlListings.sellerId, target.id))
+      await tx.delete(sqlLegacyUsers).where(inArray(sqlLegacyUsers.uid, [...new Set([target.id, authUserId])]))
+    }
+  })
+
+  await locked(async tx => {
+    const current = await fresh(tx, actor)
+    ensure(current.admin, 'Akses khusus admin.', 403)
+    const ref = firestore.collection('accounts').doc(target.id)
+    const snapshot = await tx.get(ref)
+    const account = snapshot.data() as (Account & { metadata?: Record<string, unknown> }) | undefined
+    ensure(account && account.email.trim().toLowerCase() === target.email.trim().toLowerCase(), 'Akun berubah saat penghapusan diproses. Muat ulang dan coba lagi.', 409)
+    const [requested, partnered, listingSnapshot] = await Promise.all([
+      tx.get(firestore.collection('transactions').where('requesterId', '==', target.id).where('status', 'in', ACTIVE_ORDER_STATUSES).limit(1)),
+      tx.get(firestore.collection('transactions').where('partnerId', '==', target.id).where('status', 'in', ACTIVE_ORDER_STATUSES).limit(1)),
+      tx.get(firestore.collection('listings').where('sellerId', '==', target.id).limit(400)),
+    ])
+    ensure(requested.empty && partnered.empty, 'Selesaikan atau batalkan transaksi aktif sebelum menghapus akun.', 409)
+    tx.update(ref, patch)
+    if (account.slug) tx.delete(firestore.collection('slugs').doc(account.slug))
+    for (const listing of listingSnapshot.docs) tx.update(listing.ref, { active: false })
+  })
+
+  invalidateOnboardCache(target.id)
+  merchantsCache = null
+  adminExtrasCache = null
+  expireDashboardCache()
+  invalidateCatalogCache()
 }
 
 async function moderation(actor: Actor, data: Record<string, unknown>) {
-  return locked(async tx => {
+  if (data.action === 'delete_account') {
+    const targetId = id(data.id)
+    const confirmationEmail = text(data.confirmationEmail, 254, 5).toLowerCase()
+    await deleteAdminAccount(actor, targetId, confirmationEmail)
+    return
+  }
+  if (data.action === 'request_identity_update' && isSqlConfigured()) {
+    await requestIdentityUpdateRelational(actor, id(data.id))
+    return
+  }
+  const changedAccount = await locked(async tx => {
     const current = await fresh(tx, actor)
     ensure(current.admin, 'Akses khusus admin.', 403)
     const action = data.action
@@ -904,6 +1471,8 @@ async function moderation(actor: Actor, data: Record<string, unknown>) {
       target = snap.data() as Account | undefined
     }
     ensure(target && target.id !== actor.id, 'Akun tujuan tidak ditemukan atau merupakan akun Anda.', 404)
+    ensure(!isConfiguredAdminEmail(target.email) && String(target.role) !== 'admin', 'Admin utama tidak dapat diubah atau dihapus.', 403)
+    let message = 'Peran akun diperbarui.'
     if (action === 'assistant' || action === 'remove_assistant') {
       ensure(action === 'assistant' ? target.role === 'user' && target.available === 0 && target.held === 0 : target.role === 'assistant', 'Hanya akun pemain tanpa saldo yang dapat dijadikan asisten.')
       const [reqOpen, partOpen] = await Promise.all([
@@ -912,17 +1481,178 @@ async function moderation(actor: Actor, data: Record<string, unknown>) {
       ])
       ensure(reqOpen.empty && partOpen.empty, 'Selesaikan transaksi akun ini terlebih dahulu.')
       tx.update(firestore.collection('accounts').doc(target.id), { role: action === 'assistant' ? 'assistant' : 'user' })
+    } else if (action === 'request_identity_update') {
+      ensure(['user', 'booster', 'merchant'].includes(target.role) && target.kyc === 'approved' && !!target.kycDocument, 'Hanya akun yang sudah terverifikasi yang dapat diminta memperbarui identitas.', 409)
+      tx.update(firestore.collection('accounts').doc(target.id), {
+        kyc: 'unverified',
+        kycUpdated: new Date().toISOString(),
+        kycReviewerId: current.id,
+        kycRejection: null,
+      })
+      message = 'Admin meminta Anda memperbarui data dan mengirim ulang dokumen identitas. Buka menu Verifikasi Identitas untuk melanjutkan.'
     } else {
-      ensure(action === 'suspend' || action === 'restore', 'Aksi admin tidak valid.')
-      tx.update(firestore.collection('accounts').doc(target.id), { suspended: action === 'suspend' })
+      throw new Problem('Aksi admin tidak valid.')
     }
-    announce(tx, [target.id, current.id], 'moderation', 'Status atau peran akun diperbarui.')
-  }).then(() => {
-    merchantsCache = null
-    adminExtrasCache = null
-    expireDashboardCache()
+    announce(tx, [target.id, current.id], 'moderation', message)
+    return { id: target.id, role: String(target.role), email: target.email }
   })
+  invalidateOnboardCache(changedAccount.id)
+  merchantsCache = null
+  adminExtrasCache = null
+  expireDashboardCache()
 }
+
+const accountRoles = ['user', 'booster', 'merchant', 'assistant', 'admin']
+
+const matchesAdminRoleFilter = (account: { role?: unknown; email?: unknown }, role: string | null) =>
+  !role || account.role === role || (role === 'admin' && isConfiguredAdminEmail(account.email))
+
+type AdminAccountRow = {
+  id: string
+  name: string
+  email: string
+  role: string
+  kyc: string
+  hasDocument: boolean
+  isAdmin: boolean
+  suspended: boolean
+  createdAt: string
+}
+
+const mapAdminAccountRow = (account: {
+  id: string
+  name?: string | null
+  email?: string | null
+  role?: string | null
+  kyc?: string | null
+  kycDocument?: string | null
+  createdAt?: Date | string | null
+}): AdminAccountRow => ({
+  id: account.id,
+  name: account.name || '',
+  email: account.email || '',
+  role: account.role || 'user',
+  suspended: false,
+  kyc: account.kyc || 'unverified',
+  hasDocument: !!account.kycDocument,
+  isAdmin: isConfiguredAdminEmail(account.email) || String(account.role) === 'admin',
+  createdAt: account.createdAt instanceof Date ? account.createdAt.toISOString() : String(account.createdAt || ''),
+})
+
+async function listAdminAccountsByRole(actor: Actor, role: string | null) {
+  ensure(actor.admin || (actor.role === 'admin' && role === 'admin'), 'Akses khusus admin.', 403)
+  const adminEmail = configuredAdminEmail()
+  const merged = new Map<string, AdminAccountRow>()
+
+  const [fsSnap, fsAdminSnap] = await Promise.all([
+    role ? firestore.collection('accounts').where('role', '==', role).limit(150).get().catch(() => null) : firestore.collection('accounts').limit(150).get().catch(() => null),
+    role === 'admin' && adminEmail
+      ? firestore.collection('accounts').where('email', '==', adminEmail).limit(5).get().catch(() => null)
+      : Promise.resolve(null),
+  ])
+  for (const d of [...(fsSnap?.docs || []), ...(fsAdminSnap?.docs || [])]) {
+    const data = d.data() as Account & { metadata?: Record<string, unknown> }
+    if (data.id && !data.metadata?.deletedAt && matchesAdminRoleFilter(data, role)) {
+      merged.set(data.id, mapAdminAccountRow(data))
+    }
+  }
+
+  if (isSqlConfigured()) {
+    try {
+      const condition = role === 'admin' && adminEmail
+        ? or(eq(sqlAccounts.role, 'admin'), eq(sqlAccounts.email, adminEmail))
+        : role
+          ? eq(sqlAccounts.role, role)
+          : undefined
+      const rows = await db.select({
+        id: sqlAccounts.id,
+        name: sqlAccounts.name,
+        email: sqlAccounts.email,
+        role: sqlAccounts.role,
+        kyc: sqlAccounts.kyc,
+        kycDocument: sqlAccounts.kycDocument,
+        metadata: sqlAccounts.metadata,
+        createdAt: sqlAccounts.createdAt,
+      }).from(sqlAccounts)
+        .where(condition)
+        .orderBy(desc(sqlAccounts.createdAt))
+        .limit(150)
+      for (const account of rows) {
+        if (!(account.metadata as Record<string, unknown> | null)?.deletedAt && matchesAdminRoleFilter(account, role)) {
+          merged.set(account.id, mapAdminAccountRow(account))
+        }
+      }
+    } catch (error) {
+      console.error('SQL listAdminAccountsByRole warning:', error)
+    }
+  }
+
+  return [...merged.values()]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 150)
+    .map(({ createdAt: _createdAt, ...rest }) => rest)
+}
+
+async function searchAdminAccounts(actor: Actor, rawQuery: string | null, role: string | null) {
+  ensure(actor.admin || (actor.role === 'admin' && role === 'admin'), 'Akses khusus admin.', 403)
+  const query = text(rawQuery, 100, 2)
+  const normalized = query.toLocaleLowerCase('id')
+  const merged = new Map<string, AdminAccountRow>()
+
+  const namePrefixes = [...new Set([
+    query,
+    normalized,
+    query.toLocaleUpperCase('id'),
+    `${query[0].toLocaleUpperCase('id')}${query.slice(1).toLocaleLowerCase('id')}`,
+  ])]
+  const [emailSnap, ...nameSnaps] = await Promise.all([
+    firestore.collection('accounts').where('email', '>=', normalized).where('email', '<=', `${normalized}\uf8ff`).limit(50).get().catch(() => null),
+    ...namePrefixes.map(prefix => firestore.collection('accounts').where('name', '>=', prefix).where('name', '<=', `${prefix}\uf8ff`).limit(50).get().catch(() => null)),
+  ])
+  for (const doc of [emailSnap, ...nameSnaps].flatMap(snap => snap?.docs || [])) {
+    const account = doc.data() as Account & { metadata?: Record<string, unknown> }
+    if (
+      account.id
+      && !account.metadata?.deletedAt
+      && matchesAdminRoleFilter(account, role)
+      && (account.email?.toLocaleLowerCase('id').includes(normalized) || account.name?.toLocaleLowerCase('id').includes(normalized))
+    ) {
+      merged.set(account.id, mapAdminAccountRow(account))
+    }
+  }
+
+  if (isSqlConfigured()) {
+    try {
+      const pattern = `%${normalized}%`
+      const rows = await db.select({
+        id: sqlAccounts.id,
+        name: sqlAccounts.name,
+        email: sqlAccounts.email,
+        role: sqlAccounts.role,
+        kyc: sqlAccounts.kyc,
+        kycDocument: sqlAccounts.kycDocument,
+        metadata: sqlAccounts.metadata,
+        createdAt: sqlAccounts.createdAt,
+      }).from(sqlAccounts)
+        .where(or(ilike(sqlAccounts.email, pattern), ilike(sqlAccounts.name, pattern)))
+        .orderBy(desc(sqlAccounts.createdAt))
+        .limit(150)
+      for (const account of rows) {
+        if (!(account.metadata as Record<string, unknown> | null)?.deletedAt && matchesAdminRoleFilter(account, role)) {
+          merged.set(account.id, mapAdminAccountRow(account))
+        }
+      }
+    } catch (error) {
+      console.error('SQL searchAdminAccounts warning:', error)
+    }
+  }
+
+  return [...merged.values()]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 50)
+    .map(({ createdAt: _createdAt, ...rest }) => rest)
+}
+
 
 async function storeSettings(actor: Actor, data: Record<string, unknown>) {
   return locked(async tx => {
@@ -990,6 +1720,20 @@ async function storePromoSettings(actor: Actor, data: Record<string, unknown>) {
       patch = { ...patch, signupBonusEnabled, signupBonusAmount, signupBonusStartDate, signupBonusEndDate }
     }
 
+    if (mode === 'booster_signup_bonus') {
+      const boosterSignupBonusEnabled = data.boosterSignupBonusEnabled === true
+      const boosterSignupBonusAmount = integer(data.boosterSignupBonusAmount ?? 0, 10_000_000, boosterSignupBonusEnabled ? 1000 : 0)
+      const boosterSignupBonusRecipientLimit = integer(data.boosterSignupBonusRecipientLimit ?? existing.boosterSignupBonusRecipientLimit ?? 0, 100_000, 0)
+      const boosterSignupBonusStartDate = text(data.boosterSignupBonusStartDate ?? '', 10)
+      const boosterSignupBonusEndDate = text(data.boosterSignupBonusEndDate ?? '', 10)
+      const dateRe = /^\d{4}-\d{2}-\d{2}$/
+      if (boosterSignupBonusEnabled || boosterSignupBonusStartDate || boosterSignupBonusEndDate) {
+        ensure(dateRe.test(boosterSignupBonusStartDate) && dateRe.test(boosterSignupBonusEndDate), 'Tanggal mulai dan berakhir promo wajib diisi dengan format yang benar.')
+        ensure(boosterSignupBonusStartDate <= boosterSignupBonusEndDate, 'Tanggal berakhir promo tidak boleh lebih awal dari tanggal mulai.')
+      }
+      patch = { ...patch, boosterSignupBonusEnabled, boosterSignupBonusAmount, boosterSignupBonusRecipientLimit, boosterSignupBonusStartDate, boosterSignupBonusEndDate }
+    }
+
     if (mode === 'ad_promo' || mode === 'all') {
       const adPromoEnabled = data.adPromoEnabled === true
       const rawPrice = Number(data.adPromoPrice ?? 10000)
@@ -1001,7 +1745,7 @@ async function storePromoSettings(actor: Actor, data: Record<string, unknown>) {
     }
 
     tx.set(firestore.collection('settings').doc('market'), { ...existing, ...patch, id: 1 })
-    announce(tx, [actor.id], 'settings', mode === 'signup_bonus' ? 'Pengaturan bonus pendaftaran member baru diperbarui.' : mode === 'ad_promo' ? 'Pengaturan promosi iklan penjoki diperbarui.' : 'Pengaturan promo diperbarui.')
+    announce(tx, [actor.id], 'settings', mode === 'signup_bonus' ? 'Pengaturan bonus pendaftaran member baru diperbarui.' : mode === 'booster_signup_bonus' ? 'Pengaturan bonus pendaftaran penjoki diperbarui.' : mode === 'ad_promo' ? 'Pengaturan promosi iklan penjoki diperbarui.' : 'Pengaturan promo diperbarui.')
   })
   invalidateConfigCache()
   invalidateCatalogCache()
@@ -1183,12 +1927,14 @@ async function tiktokCallback(request: Request, url: URL) {
   })
 }
 
-const dashboardPaths = ['dashboard', 'transactions', 'profile', 'presence', 'listings', 'merchant-ad', 'verification', 'events', 'notifications', 'tickets', 'admin']
+const dashboardPaths = ['dashboard', 'transactions', 'profile', 'presence', 'listings', 'merchant-ad', 'merchant-identity', 'verification', 'events', 'notifications', 'tickets', 'admin']
 
 async function isAllowedOrigin(request: Request, url: URL) {
   const origin = request.headers.get('origin')
   if (!origin) return false
   if (origin === url.origin) return true
+  // Preserve browser same-origin writes when a proxy rewrites the upstream host.
+  if (request.headers.get('sec-fetch-site') === 'same-origin') return true
   try {
     const originHost = new URL(origin).hostname.toLowerCase()
     const fwdHost = (request.headers.get('x-forwarded-host') || '').split(',')[0].trim().split(':')[0].toLowerCase()
@@ -1226,21 +1972,13 @@ export default async function handler(request: Request, context: Context) {
             appId: process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || firebaseConfig.appId || '',
           },
           tiktokEnabled: !!(process.env.TIKTOK_CLIENT_KEY?.trim() && process.env.TIKTOK_CLIENT_SECRET?.trim()),
+          googleEnabled: !!(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim()),
         })
       }
       if (param === 'tiktok' && !extension && method === 'GET') return tiktokStart(url)
       if (param === 'tiktok' && extension === 'callback' && method === 'GET') return tiktokCallback(request, url)
-      if (param === 'session' && method === 'POST') {
-        const data = await fields(request)
-        const cookieFlags = url.protocol === 'https:' ? 'Path=/api; HttpOnly; SameSite=None; Secure' : 'Path=/api; HttpOnly; SameSite=Lax'
-        if (!data.token) {
-          return json({ ok: true }, 200, { 'Set-Cookie': `jokihub_session=; ${cookieFlags}; Max-Age=0` })
-        }
-        const token = text(data.token, 4096, 20)
-        await adminAuth.verifyIdToken(token)
-        return json({ ok: true }, 200, { 'Set-Cookie': `jokihub_session=${encodeURIComponent(token)}; ${cookieFlags}; Max-Age=3600` })
-      }
-      throw new Problem('Halaman tidak ditemukan.', 404)
+      if (param === 'session' && method === 'GET') return json(await identity(request, url))
+      return betterAuth.handler(request)
     }
 
     if (!param && route === 'assetlinks' && method === 'GET') {
@@ -1255,6 +1993,7 @@ export default async function handler(request: Request, context: Context) {
         : []
       return Response.json(payload, { status: 200, headers: { 'Cache-Control': 'public, max-age=300', 'X-Content-Type-Options': 'nosniff' } })
     }
+    if (route === 'testimonials' && !param && !extension && !extra) return await handleTestimonials(request, url)
     if (!param && route === 'catalog' && method === 'GET') return json(await catalog())
     if (route === 'listings' && param && extension === 'banner' && method === 'GET') {
       const listingId = id(param)
@@ -1262,8 +2001,8 @@ export default async function handler(request: Request, context: Context) {
       const listing = snap.data() as Listing | undefined
       ensure(listing?.bannerType, 'Banner layanan tidak ditemukan.', 404)
       if (!listing.active) {
-        const auth = await identity(request, url)
-        ensure(auth && (auth.id === listing.sellerId || auth.admin), 'Banner layanan tidak ditemukan.', 404)
+        const identityResult = await identity(request, url)
+        ensure(identityResult && (identityResult.id === listing.sellerId || identityResult.admin), 'Banner layanan tidak ditemukan.', 404)
       }
       const file = bucket().file(`listing-banners/${listing.id}`)
       const [exists] = await file.exists()
@@ -1288,8 +2027,6 @@ export default async function handler(request: Request, context: Context) {
           const snap = await firestore.collection('accounts')
             .where('slug', '==', slug)
             .where('role', '==', 'booster')
-            .where('kyc', '==', 'approved')
-            .where('suspended', '==', false)
             .limit(1)
             .get()
           return snap.docs[0]?.data() as Account | undefined
@@ -1298,7 +2035,7 @@ export default async function handler(request: Request, context: Context) {
           const snap = await firestore.collection('accounts').where('slug', '==', slug).get()
           return snap.docs
             .map(d => d.data() as Account)
-            .find(s => s.role === 'booster' && s.kyc === 'approved' && !s.suspended)
+            .find(s => s.role === 'booster')
         }
       }
       const seller = await findSeller()
@@ -1317,6 +2054,7 @@ export default async function handler(request: Request, context: Context) {
         }
       }
       const getSellerReviews = async () => {
+        if (isSqlConfigured()) return getSellerOrderReviewsSql(seller.id)
         try {
           const snap = await firestore.collection('reviews').where('sellerId', '==', seller.id).orderBy('createdAt', 'desc').limit(100).get()
           return snap.docs.map(d => d.data())
@@ -1346,9 +2084,9 @@ export default async function handler(request: Request, context: Context) {
         slotFull: false,
       }
       const reviewCount = ratingRows.length
-      const avgRating = reviewCount
-        ? Number((ratingRows.reduce((sum, r) => sum + ((r.rating as number) || 0), 0) / reviewCount).toFixed(1))
-        : undefined
+      let ratingTotal = 0
+      for (const review of ratingRows) ratingTotal += Number(review.rating || 0)
+      const avgRating = reviewCount ? Number((ratingTotal / reviewCount).toFixed(1)) : undefined
       const nowMs = Date.now()
       const services = activeListingRows.map(l => {
         const promoted = isListingPromoted(l, nowMs)
@@ -1411,7 +2149,6 @@ export default async function handler(request: Request, context: Context) {
         throw error
       }
     }
-    ensure(!actor.suspended, 'Akun Anda ditangguhkan. Hubungi pengelola marketplace.', 403)
 
     if (route === 'verification') {
       const production = context.deploy?.context === 'production' || process.env.NODE_ENV === 'production'
@@ -1419,6 +2156,7 @@ export default async function handler(request: Request, context: Context) {
       if (param && extension === 'preview' && method === 'POST') return json(await identityPreview(actor, param, production))
       if (!param && !extension && method === 'POST') {
         await uploadIdentity(actor, request, production)
+        invalidateOnboardCache(actor.id)
         expireDashboardCache(actor.id)
         return json({ ok: true }, 201)
       }
@@ -1436,6 +2174,19 @@ export default async function handler(request: Request, context: Context) {
       throw new Problem('Halaman tidak ditemukan.', 404)
     }
 
+    if (route === 'merchant-identity' && param && !extension && method === 'GET') {
+      const merchantSnapshot = await firestore.collection('accounts').doc(id(param)).get()
+      const merchant = merchantSnapshot.data() as Account | undefined
+      ensure(merchant && merchant.role === 'merchant' && merchant.kyc === 'approved' && merchant.advertised && accountBanks(merchant).length > 0 && !isAccountInactiveTooLong(merchant), 'Merchant tidak tersedia.', 404)
+      return json({ identityName: merchant.kycFullName?.trim() || merchant.name })
+    }
+
+    if (route === 'admin' && param === 'accounts' && !extension && method === 'GET') {
+      const role = url.searchParams.get('role')
+      ensure(!role || accountRoles.includes(role), 'Peran akun tidak valid.', 400)
+      const query = url.searchParams.get('q')
+      return json({ people: query ? await searchAdminAccounts(actor, query, role) : await listAdminAccountsByRole(actor, role) })
+    }
     if (route === 'dashboard' && !param && (method === 'GET' || method === 'POST')) return json(await dashboard(actor))
     if (route === 'events' && !param && method === 'GET') return events(request, actor, url)
     if (route === 'admin' && param === 'export' && method === 'GET') return csv(actor)
@@ -1455,8 +2206,7 @@ export default async function handler(request: Request, context: Context) {
 
     ensure(method === 'POST', 'Metode tidak didukung.', 405)
     if (route === 'transactions' && param && extension === 'proof') {
-      ensure(Number(request.headers.get('content-length') || '0') < 3300000, 'Ukuran bukti maksimal 3 MB.', 413)
-      const form = await request.formData()
+      const form = await boundedMultipart(request)
       const file = form.get('proof')
       ensure(file instanceof File, 'Pilih gambar bukti pembayaran.')
       await uploadProof(actor, param, file, form.get('reference'))
@@ -1464,8 +2214,7 @@ export default async function handler(request: Request, context: Context) {
       return json({ ok: true })
     }
     if (route === 'listings' && param && extension === 'banner') {
-      ensure(Number(request.headers.get('content-length') || '0') < 3300000, 'Ukuran banner maksimal 3 MB.', 413)
-      const form = await request.formData()
+      const form = await boundedMultipart(request)
       const file = form.get('banner')
       ensure(file instanceof File, 'Pilih gambar banner terlebih dahulu.')
       await uploadListingBanner(actor, param, file)
@@ -1482,9 +2231,9 @@ export default async function handler(request: Request, context: Context) {
     }
     if (route === 'transactions' && param && extension === 'chat') await sendMessage(actor, param, data)
     else if (route === 'transactions' && param && !extension) { await updateDeal(actor, param, data); merchantsCache = null; adminExtrasCache = null; expireDashboardCache() }
-    else if (route === 'profile' && !param) await profile(actor, data)
+    else if (route === 'profile' && !param) await profile(actor, data, (await betterAuth.api.getSession({ headers: request.headers }).catch(() => null))?.user.id)
     else if (route === 'presence' && !param) await updatePresence(actor, data)
-    else if (route === 'notifications' && param === 'read') { await markNotificationsRead(actor, data); expireDashboardCache(actor.id) }
+    else if (route === 'notifications' && param === 'read') { await markNotificationsRead(actor); expireDashboardCache(actor.id) }
     else if (route === 'listings' && !param) { const saved = await saveListing(actor, data); expireDashboardCache(actor.id); return json({ ok: true, id: saved.id }) }
     else if (route === 'listings' && param && extension === 'toggle') { await toggleListingVisibility(actor, param, data.active === true); expireDashboardCache(actor.id) }
     else if (route === 'listings' && param && extension === 'promote') { await promoteListing(actor, param, data.key); adminExtrasCache = null; expireDashboardCache(actor.id) }
@@ -1505,8 +2254,8 @@ export default async function handler(request: Request, context: Context) {
     if (isFirestoreQuotaError(error)) {
       return json({ error: 'Kuota harian database Firestore sedang penuh. Silakan coba beberapa saat lagi.' }, 503)
     }
-    const msg = error instanceof Error ? error.message : 'UNEXPECTED'
-    console.error(`JokiHub API error [${route}]: ${msg}`)
+    const diagnostic = error instanceof Error ? error.stack || error.message : 'UNEXPECTED'
+    console.error(`JokiHub API error [${route}]: ${diagnostic}`)
     return json({ error: 'Layanan sedang tidak tersedia. Silakan coba kembali.' }, 503)
   }
 }

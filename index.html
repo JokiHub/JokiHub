@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#0a0e14" />
+    <meta name="theme-color" content="#eff3f5" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -19,11 +19,31 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;0,900;1,800;1,900&amp;family=Outfit:wght@400;500;600;700;800&amp;family=IBM+Plex+Mono:wght@500;600&amp;display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;0,900;1,800;1,900&amp;family=Outfit:wght@400;500;600;700;800&amp;display=swap" rel="stylesheet" />
     <title>JokiHub — Marketplace Joki Game</title>
-    <script>try{var t=localStorage.getItem('jokihub-theme')==='light'?'light':'dark';document.documentElement.dataset.theme=t;}catch(e){}</script>
+    <script>try{var t=localStorage.getItem('jokihub-theme')==='dark'?'dark':'light';document.documentElement.dataset.theme=t;}catch(e){document.documentElement.dataset.theme='light'}</script>
+    <style>
+      #splash{position:fixed;inset:0;z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:#0a0e14;color:#f3f7fa;font-family:'Outfit',system-ui,sans-serif;transition:opacity .6s ease,visibility .6s ease;--splash-accent:#56f4bd;--splash-track:#202a38;--splash-muted:#a5b2c2}
+      html[data-theme="light"] #splash{background:#f2f6fa;color:#0f1720;--splash-accent:#087f8c;--splash-track:#d6e0e4;--splash-muted:#526a76}
+      #splash.is-hidden{opacity:0;visibility:hidden}
+      #splash img{width:64px;height:64px;animation:splash-logo .9s cubic-bezier(.2,.7,.2,1) both}
+      #splash .splash-name{margin:0;font-family:'Barlow Condensed',system-ui,sans-serif;font-weight:800;font-size:2.25rem;letter-spacing:.06em;text-transform:uppercase;line-height:1;animation:splash-rise .9s .15s cubic-bezier(.2,.7,.2,1) both}
+      #splash .splash-tagline{margin:0;font-size:.8rem;letter-spacing:.14em;text-transform:uppercase;color:var(--splash-muted);animation:splash-rise .9s .3s cubic-bezier(.2,.7,.2,1) both}
+      #splash .splash-bar{position:relative;width:120px;height:2px;margin-top:14px;overflow:hidden;border-radius:2px;background:var(--splash-track)}
+      #splash .splash-bar::after{content:"";position:absolute;inset:0;width:40%;background:var(--splash-accent);animation:splash-sweep 1.4s ease-in-out infinite}
+      @keyframes splash-logo{from{opacity:0;transform:scale(.92)}to{opacity:1;transform:none}}
+      @keyframes splash-rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+      @keyframes splash-sweep{from{transform:translateX(-100%)}to{transform:translateX(260%)}}
+      @media (prefers-reduced-motion: reduce){#splash *,#splash *::after{animation:none!important}}
+    </style>
   </head>
   <body>
+    <div id="splash" role="status" aria-label="Memuat JokiHub">
+      <img src="/forge.svg" alt="" width="64" height="64" />
+      <p class="splash-name">JokiHub</p>
+      <p class="splash-tagline">Naik Rank. Tanpa Ribet.</p>
+      <div class="splash-bar" aria-hidden="true"></div>
+    </div>
     <div id="app"></div>
     <dialog id="modal" aria-labelledby="modal-title"></dialog>
     <div id="toast" class="toast" role="status" hidden></div>

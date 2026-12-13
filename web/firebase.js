@@ -1,212 +1,115 @@
-import { initializeApp } from 'firebase/app'
-import {
-  GoogleAuthProvider,
-  createUserWithEmailAndPassword,
-  getAuth,
-  onAuthStateChanged,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  signInWithCustomToken,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-} from 'firebase/auth'
+let cachedUser = null
+let cachedCustomDomain = ''
+let cachedGoogleEnabled = false
+export const getCustomDomain = () => cachedCustomDomain
+export const isGoogleLoginEnabled = () => cachedGoogleEnabled
 
-let auth = null
-let tiktokEnabled = false
-let customDomain = ''
-
-function readEnvConfig() {
-  const env = import.meta.env || {}
-  return {
-    apiKey: env.VITE_FIREBASE_API_KEY || '',
-    authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || '',
-    projectId: env.VITE_FIREBASE_PROJECT_ID || '',
-    storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || '',
-    messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-    appId: env.VITE_FIREBASE_APP_ID || '',
-  }
-}
-
-async function ensureAuth() {
-  if (auth) return auth
-  let config = readEnvConfig()
-  try {
-    const res = await fetch('/api/auth/config')
-    if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
-      const data = await res.json()
-      tiktokEnabled = !!data.tiktokEnabled
-      customDomain = typeof data.customDomain === 'string' ? data.customDomain.trim() : ''
-      if (data.firebase?.apiKey) {
-        config = {
-          ...config,
-          ...data.firebase,
-          apiKey: config.apiKey || data.firebase.apiKey,
-          projectId: config.projectId || data.firebase.projectId,
-        }
-      }
+async function authRequest(endpoint, payload, failureMessage) {
+  const response = await fetch(`/api/auth/${endpoint}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const result = await response.json().catch(() => ({}))
+  if (!response.ok || result.error) {
+    const errorPayload = result.error && typeof result.error === 'object' ? result.error : result
+    if (response.status === 429 && typeof errorPayload.message === 'string') {
+      throw new Error(errorPayload.message)
     }
-  } catch {}
-  if (!config.apiKey || !config.projectId) return null
-  const app = initializeApp(config)
-  auth = getAuth(app)
-  return auth
-}
-
-export const isTikTokEnabled = () => tiktokEnabled
-export const getCustomDomain = () => customDomain
-export const isAuthReady = () => !!auth
-
-let cachedToken = null
-export const getCachedToken = () => cachedToken
-
-export async function getIdToken() {
-  const instance = await ensureAuth()
-  if (!instance?.currentUser) {
-    cachedToken = null
-    return null
+    const message = failureMessage || (endpoint === 'sign-in/email'
+      ? 'Email/kata sandi tidak sesuai atau email belum diverifikasi. Akun lama? Daftar dengan email yang sama untuk menautkan data.'
+      : 'Permintaan autentikasi tidak dapat diproses.')
+    throw new Error(message)
   }
-  cachedToken = await instance.currentUser.getIdToken()
-  return cachedToken
+  return result
 }
 
-async function syncSessionCookie(user) {
-  try {
-    const token = user ? await user.getIdToken() : null
-    cachedToken = token
-    await fetch('/api/auth/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
-    })
-  } catch {}
+async function currentUser() {
+  const response = await fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store' })
+  if (!response.ok) throw new Error('Sesi tidak dapat diperiksa.')
+  const result = await response.json()
+  cachedUser = result && typeof result.id === 'string' ? result : null
+  return cachedUser
 }
+
+export const getCachedToken = () => null
+export async function getIdToken() { return null }
 
 export async function initAuth(onChange) {
-  const instance = await ensureAuth()
-  if (!instance) {
-    onChange(null)
-    return null
-  }
-  return new Promise(resolve => {
-    let settled = false
-    onAuthStateChanged(instance, async user => {
-      await syncSessionCookie(user)
-      const mapped = user ? {
-        id: user.uid,
-        email: user.email,
-        name: user.displayName || user.email?.split('@')[0] || 'Pemain',
-        emailVerified: user.emailVerified || user.providerData.some(p => p.providerId === 'google.com') || user.uid.startsWith('tiktok_'),
-      } : null
-      onChange(mapped)
-      if (!settled) {
-        settled = true
-        resolve(mapped)
-      }
-    })
-  })
-}
-
-function authError(err) {
-  const code = err?.code || ''
-  if (code === 'auth/unauthorized-domain') {
-    const hosts = [
-      location.hostname,
-      ...Array.from(location.ancestorOrigins || []).map(origin => {
-        try { return new URL(origin).hostname } catch { return origin }
-      }),
-    ]
-    const unique = [...new Set(hosts.filter(Boolean))].join(', ')
-    return new Error(`Tambahkan domain ini ke Authorized domains Firebase: ${unique} — atau buka aplikasi di tab baru.`)
-  }
-  const messages = {
-    'auth/configuration-not-found': 'Firebase Authentication belum diaktifkan di Firebase Console (Security → Authentication → Get started).',
-    'auth/operation-not-allowed': 'Metode login ini belum diaktifkan di Firebase Authentication.',
-    'auth/popup-closed-by-user': 'Login dibatalkan karena jendela pop-up ditutup.',
-    'auth/popup-blocked': 'Pop-up login diblokir browser. Izinkan pop-up lalu coba lagi.',
-    'auth/invalid-credential': 'Email atau kata sandi tidak sesuai.',
-    'auth/wrong-password': 'Email atau kata sandi tidak sesuai.',
-    'auth/user-not-found': 'Akun dengan email ini tidak ditemukan.',
-    'auth/email-already-in-use': 'Email sudah terdaftar. Silakan masuk.',
-    'auth/weak-password': 'Kata sandi terlalu lemah (minimal 6–8 karakter).',
-    'auth/too-many-requests': 'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.',
-  }
-  return new Error(messages[code] || err?.message || 'Gagal memproses autentikasi.')
+  const [user, config] = await Promise.all([
+    currentUser(),
+    fetch('/api/auth/config', { credentials: 'same-origin', cache: 'no-store' }).then(response => response.ok ? response.json() : {}).catch(() => ({})),
+  ])
+  cachedCustomDomain = typeof config.customDomain === 'string' ? config.customDomain.trim() : ''
+  cachedGoogleEnabled = config.googleEnabled === true
+  onChange(user)
+  return user
 }
 
 export async function emailLogin(email, password) {
-  const instance = await ensureAuth()
-  if (!instance) throw new Error('Konfigurasi Firebase belum diatur.')
-  let cred
-  try {
-    cred = await signInWithEmailAndPassword(instance, email, password)
-  } catch (err) {
-    throw authError(err)
-  }
-  if (!cred.user.emailVerified) {
-    await sendEmailVerification(cred.user).catch(() => {})
-    await signOut(instance)
-    throw new Error('Email belum diverifikasi. Periksa kotak masuk email Anda.')
-  }
-  await syncSessionCookie(cred.user)
-  return { id: cred.user.uid, email: cred.user.email, name: cred.user.displayName }
+  await authRequest('sign-in/email', { email, password })
+  const user = await currentUser()
+  if (!user) throw new Error('Sesi masuk tidak dapat dibuat.')
+  return user
 }
 
 export async function emailSignup(email, password, name) {
-  const instance = await ensureAuth()
-  if (!instance) throw new Error('Konfigurasi Firebase belum diatur.')
-  let cred
-  try {
-    cred = await createUserWithEmailAndPassword(instance, email, password)
-  } catch (err) {
-    throw authError(err)
-  }
-  if (name) await updateProfile(cred.user, { displayName: name })
-  await sendEmailVerification(cred.user)
-  await signOut(instance)
+  await authRequest(
+    'sign-up/email',
+    { email, password, name },
+    'Pendaftaran belum dapat diselesaikan. Jika akun sudah dibuat, masuk ke halaman Masuk lalu gunakan Kirim ulang email verifikasi.',
+  )
   return null
 }
 
 export async function googleLogin() {
-  const instance = await ensureAuth()
-  if (!instance) throw new Error('Konfigurasi Firebase belum diatur.')
-  const provider = new GoogleAuthProvider()
-  provider.setCustomParameters({ prompt: 'select_account' })
-  let cred
-  try {
-    cred = await signInWithPopup(instance, provider)
-  } catch (err) {
-    throw authError(err)
+  const response = await fetch('/api/auth/sign-in/social', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider: 'google', callbackURL: `${location.origin}/` }),
+  })
+  const result = await response.json().catch(() => ({}))
+  if (!response.ok || typeof result.url !== 'string') {
+    throw new Error('Masuk dengan Google belum dapat diproses. Coba lagi nanti.')
   }
-  await syncSessionCookie(cred.user)
-  return { id: cred.user.uid, email: cred.user.email, name: cred.user.displayName }
+  location.assign(result.url)
 }
 
-export async function tiktokLogin(customToken) {
-  const instance = await ensureAuth()
-  if (!instance) throw new Error('Konfigurasi Firebase belum diatur.')
-  try {
-    const cred = await signInWithCustomToken(instance, customToken)
-    await syncSessionCookie(cred.user)
-    return { id: cred.user.uid, email: cred.user.email, name: cred.user.displayName }
-  } catch (err) {
-    throw authError(err)
-  }
+export async function resendVerification(email) {
+  await authRequest('send-verification-email', {
+    email,
+    callbackURL: `${location.origin}/`,
+  })
 }
 
 export async function resetPassword(email) {
-  const instance = await ensureAuth()
-  if (!instance) throw new Error('Konfigurasi Firebase belum diatur.')
-  try {
-    await sendPasswordResetEmail(instance, email)
-  } catch (err) {
-    throw authError(err)
-  }
+  await authRequest('request-password-reset', {
+    email,
+    redirectTo: `${location.origin}/?reset=1`,
+  })
+}
+
+export async function changePassword(currentPassword, newPassword) {
+  await authRequest('change-password', { currentPassword, newPassword, revokeOtherSessions: true }, 'Kata sandi saat ini tidak sesuai atau kata sandi baru tidak memenuhi syarat.')
+}
+
+export async function changeEmail(newEmail) {
+  await authRequest('change-email', {
+    newEmail,
+    callbackURL: `${location.origin}/dashboard/profil`,
+  }, 'Email baru tidak dapat digunakan. Pastikan email belum dipakai akun lain.')
+}
+
+export async function completePasswordReset(newPassword) {
+  const token = new URLSearchParams(location.search).get('token')
+  if (!token) throw new Error('Tautan atur ulang kata sandi tidak valid atau sudah kedaluwarsa.')
+  await authRequest('reset-password', { newPassword, token })
+  cachedUser = null
 }
 
 export async function firebaseLogout() {
-  const instance = await ensureAuth()
-  if (instance) await signOut(instance)
-  await syncSessionCookie(null)
+  await authRequest('sign-out', {})
+  cachedUser = null
 }

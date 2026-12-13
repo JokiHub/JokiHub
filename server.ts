@@ -2,15 +2,16 @@ import { createServer } from 'node:http'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import express from 'express'
-import firebaseConfig from './firebase-applet-config.json'
-import apiHandler from './netlify/server/index'
-import { configuration } from './netlify/server/market'
+import firebaseConfig from './firebase-applet-config.json' with { type: 'json' }
+import apiHandler from './netlify/server/index.js'
+import { configuration } from './netlify/server/market.js'
+import { auth } from './src/lib/auth.js'
 
 const port = Number(process.env.PORT) || 3000
 const host = '0.0.0.0'
 const isProd = process.env.NODE_ENV === 'production'
 
-const app = express()
+export const app = express()
 app.set('trust proxy', true)
 
 app.get('/.well-known/assetlinks.json', async (_req, res) => {
@@ -88,6 +89,50 @@ app.all('/__/auth/*splat', async (req, res) => {
   }
 })
 
+app.all('/api/auth/*splat', express.raw({ type: 'application/json', limit: '16kb' }), async (req, res, next) => {
+  if (['/api/auth/config', '/api/auth/session', '/api/auth/tiktok', '/api/auth/tiktok/callback'].includes(req.path)) {
+    next()
+    return
+  }
+
+  try {
+    const proto = req.get('x-forwarded-proto')?.split(',')[0]?.trim() || req.protocol || 'http'
+    const reqHost = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host') || `localhost:${port}`
+    const fullUrl = `${proto}://${reqHost}${req.originalUrl}`
+    const headers = new Headers()
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (value === undefined || ['host', 'connection', 'content-length', 'accept-encoding'].includes(key.toLowerCase())) continue
+      if (Array.isArray(value)) for (const item of value) headers.append(key, item)
+      else headers.set(key, value)
+    }
+    const hasBody = req.method !== 'GET' && req.method !== 'HEAD'
+    const body = Buffer.isBuffer(req.body) ? req.body : undefined
+    const init: RequestInit & { duplex?: 'half' } = { method: req.method, headers }
+    if (hasBody && body) {
+      init.body = body as unknown as BodyInit
+      init.duplex = 'half'
+    }
+    const response = await auth.handler(new Request(fullUrl, init))
+    res.status(response.status)
+    const setCookies = typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : []
+    response.headers.forEach((value, key) => {
+      if (key.toLowerCase() !== 'set-cookie') res.setHeader(key, value)
+    })
+    if (setCookies.length) res.setHeader('set-cookie', setCookies)
+    if (!response.body) {
+      res.end()
+      return
+    }
+    const stream = Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream)
+    stream.on('error', () => { if (!res.writableEnded) res.end() })
+    stream.pipe(res)
+  } catch (error) {
+    console.error('Better Auth adapter error', error instanceof Error ? error.message : 'Unknown error')
+    if (!res.headersSent) res.status(503).json({ error: 'Layanan autentikasi sedang tidak tersedia.' })
+    else if (!res.writableEnded) res.end()
+  }
+})
+
 app.all('/api/*splat', async (req, res) => {
   try {
     const proto = req.get('x-forwarded-proto')?.split(',')[0]?.trim() || req.protocol || 'http'
@@ -129,7 +174,7 @@ app.all('/api/*splat', async (req, res) => {
     const setCookies = typeof webResponse.headers.getSetCookie === 'function'
       ? webResponse.headers.getSetCookie()
       : []
-    webResponse.headers.forEach((value, key) => {
+    webResponse.headers.forEach((value: string, key: string) => {
       if (key.toLowerCase() !== 'set-cookie') res.setHeader(key, value)
     })
     if (setCookies.length) res.setHeader('set-cookie', setCookies)
@@ -236,4 +281,4 @@ export class ErrorOverlay {}
   })
 }
 
-void start()
+if (process.env.VERCEL !== '1') void start()

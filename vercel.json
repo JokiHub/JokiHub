@@ -1,7 +1,8 @@
 {
   "framework": "vite",
   "rewrites": [
-    { "source": "/.well-known/assetlinks.json", "destination": "/api/assetlinks" },
-    { "source": "/((?!api/|assets/|img/|\\.well-known/|manifest\\.webmanifest|sw\\.js|workbox-.*|pwa-.*|apple-touch-icon\\.png).*)", "destination": "/index.html" }
+    { "source": "/.well-known/assetlinks.json", "destination": "/api/index?__v0_route=.well-known/assetlinks.json" },
+    { "source": "/api/:path*", "destination": "/api/index?__v0_route=:path*" },
+    {       "source": "/((?!api/|assets/|img/|\\.well-known/|sitemap\\.xml$|robots\\.txt$|manifest\\.webmanifest$|sw\\.js$|workbox-.*|pwa-.*|apple-touch-icon\\.png$).*)", "destination": "/index.html" }
   ]
 }

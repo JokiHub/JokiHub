@@ -4,8 +4,8 @@ import { cert, getApps, initializeApp } from 'firebase-admin/app'
 import { getAuth } from 'firebase-admin/auth'
 import { getFirestore } from 'firebase-admin/firestore'
 import { getStorage } from 'firebase-admin/storage'
-import { isSqlConfigured, pool } from '../src/db/index.ts'
-import { adminAuth as appletAdminAuth } from '../src/lib/firebase-admin.ts'
+import { isSqlConfigured, pool } from '../src/db/index.js'
+import { adminAuth as appletAdminAuth } from '../src/lib/firebase-admin.js'
 
 function normalizePrivateKey(key: string | undefined) {
   if (!key) return undefined
@@ -56,6 +56,7 @@ function applyFiltersAndSort<T extends { id: string; data: DocRecord }>(
       const v = data[f.field]
       if (f.op === '==') return v === f.value
       if (f.op === '>') return Number(v) > Number(f.value) || String(v) > String(f.value)
+      if (f.op === '>=') return Number(v) >= Number(f.value) || String(v) >= String(f.value)
       if (f.op === '<') return String(v) < String(f.value)
       if (f.op === '<=') return String(v) <= String(f.value)
       if (f.op === 'in' && Array.isArray(f.value)) return f.value.includes(v)
@@ -175,11 +176,13 @@ function createInMemoryStorage() {
 function buildSqlQuery(collectionName: string, filters: QueryFilter[]) {
   const params: unknown[] = [collectionName]
   const clauses = ['collection = $1']
+  const sqlOperators: Record<string, string> = { '==': '=', '>': '>', '>=': '>=', '<': '<', '<=': '<=' }
   for (const f of filters) {
-    if (f.op === '==' && (typeof f.value === 'string' || typeof f.value === 'boolean')) {
+    const operator = sqlOperators[f.op]
+    if (operator && (typeof f.value === 'string' || typeof f.value === 'boolean' || typeof f.value === 'number')) {
       const fieldIdx = params.push(f.field)
       const valIdx = params.push(String(f.value))
-      clauses.push(`jsonb_extract_path_text(data, $${fieldIdx}) = $${valIdx}`)
+      clauses.push(`jsonb_extract_path_text(data, $${fieldIdx}) ${operator} $${valIdx}`)
     }
   }
   return {
@@ -610,7 +613,13 @@ let adminAuthInstance: ReturnType<typeof getAuth>
 let storageInstance: ReturnType<typeof getStorage>
 let bucketFn: () => ReturnType<ReturnType<typeof getStorage>['bucket']>
 
-if (hasAdminCredentials()) {
+if (isSqlConfigured()) {
+  firestoreInstance = createPostgresFirestore() as unknown as ReturnType<typeof getFirestore>
+  adminAuthInstance = appletAdminAuth
+  const pgBucket = createPostgresBucket()
+  storageInstance = { bucket: () => pgBucket } as unknown as ReturnType<typeof getStorage>
+  bucketFn = () => pgBucket as unknown as ReturnType<ReturnType<typeof getStorage>['bucket']>
+} else if (hasAdminCredentials()) {
   const app = getApps()[0] ?? initializeApp({
     credential: createCredential(),
     storageBucket: process.env.FIREBASE_STORAGE_BUCKET?.trim() || undefined,
@@ -624,12 +633,6 @@ if (hasAdminCredentials()) {
     () => storageInstance.bucket(process.env.FIREBASE_STORAGE_BUCKET?.trim() || undefined),
   )
   bucketFn = () => smartBucket as unknown as ReturnType<ReturnType<typeof getStorage>['bucket']>
-} else if (isSqlConfigured()) {
-  firestoreInstance = createPostgresFirestore() as unknown as ReturnType<typeof getFirestore>
-  adminAuthInstance = appletAdminAuth
-  const pgBucket = createPostgresBucket()
-  storageInstance = { bucket: () => pgBucket } as unknown as ReturnType<typeof getStorage>
-  bucketFn = () => pgBucket as unknown as ReturnType<ReturnType<typeof getStorage>['bucket']>
 } else {
   console.warn('[AI Studio] Cloud SQL & Firebase Admin credentials not configured — using in-memory stub')
   firestoreInstance = createInMemoryFirestore() as unknown as ReturnType<typeof getFirestore>

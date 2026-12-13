@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.env.development.local
+.env.production.local
+.vercel
+.env*
